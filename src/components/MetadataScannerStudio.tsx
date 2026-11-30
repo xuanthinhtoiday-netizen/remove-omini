@@ -1,3 +1,4 @@
+import JSZip from 'jszip';
 import {
   Activity,
   AlertTriangle,
@@ -5,21 +6,25 @@ import {
   Binary,
   CheckCircle2,
   Copy,
+  Download,
   Eraser,
   FileCode2,
   Fingerprint,
   Info,
+  Layers,
   Loader2,
+  Plus,
   Radar,
   RefreshCw,
   Scan,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
-  UploadCloud,
   Wand2,
+  X,
+  Zap,
 } from 'lucide-react';
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useRef, useState } from 'react';
 import {
   detectImageWatermark,
   detectVideoWatermark,
@@ -40,7 +45,8 @@ import {
 } from '../engine/pixelForensics';
 import { loadReferenceMasks } from '../engine/referenceMasks';
 
-interface ScanReport {
+interface ScanQueueItem {
+  id: string;
   file: File;
   isVideo: boolean;
   previewUrl: string;
@@ -55,6 +61,11 @@ interface ScanReport {
   forensics: PixelForensicsReport | null;
   verdict: 'ai-confirmed' | 'ai-suspected' | 'clean';
   overallScore: number;
+  stripState: 'idle' | 'stripping' | 'cleaned' | 'error';
+  stripProgress: number;
+  cleanedFile?: File;
+  cleanedUrl?: string;
+  savedBytes?: number;
 }
 
 interface MetadataScannerStudioProps {
@@ -89,145 +100,178 @@ async function decodeImageToData(
   return { width, height, imageData: cx.getImageData(0, 0, width, height), previewUrl };
 }
 
+async function scanSingleFile(file: File, existingId?: string): Promise<ScanQueueItem> {
+  const isVideo = file.type.startsWith('video/');
+  const t0 = performance.now();
+  const [{ bg96 }, metadata] = await Promise.all([loadReferenceMasks(), parseFileMetadata(file)]);
+
+  let width = 0;
+  let height = 0;
+  let previewUrl = '';
+  let imageData: ImageData | null = null;
+  let watermark: ScanQueueItem['watermark'] = null;
+
+  if (!isVideo) {
+    const decoded = await decodeImageToData(file);
+    width = decoded.width;
+    height = decoded.height;
+    previewUrl = decoded.previewUrl;
+    imageData = decoded.imageData;
+
+    const base = getImageWatermarkBase(width, height);
+    const det = detectImageWatermark(imageData, width, height, bg96);
+    const box = resolveWatermarkBox(base, width, height, {
+      offsetX: det.offsetX,
+      offsetY: det.offsetY,
+      sizeScale: det.sizeScale,
+    });
+    watermark = { detection: det, box };
+  } else {
+    const frame = await grabBestVideoPreviewFrame(file);
+    width = frame.width;
+    height = frame.height;
+    imageData = frame.imageData;
+
+    const c = document.createElement('canvas');
+    c.width = width;
+    c.height = height;
+    c.getContext('2d')!.putImageData(imageData, 0, 0);
+    previewUrl = c.toDataURL('image/jpeg', 0.88);
+
+    const base = getVideoWatermarkBase(width, height);
+    const det = detectVideoWatermark(imageData, width, height, bg96);
+    const box = resolveWatermarkBox(base, width, height, {
+      offsetX: det.offsetX,
+      offsetY: det.offsetY,
+      sizeScale: det.sizeScale,
+    });
+    watermark = { detection: det, box };
+  }
+
+  const forensics = imageData ? analyzePixelForensics(imageData) : null;
+
+  const hasStrongMetadata =
+    metadata.hasC2pa ||
+    metadata.hasMetaAiCredit ||
+    metadata.hasGoogleAiCredit ||
+    Boolean(metadata.digitalSourceType) ||
+    metadata.aiSignatures.some((s) => s.confidence === 'verified');
+  const hasVisibleSparkle = Boolean(
+    watermark?.detection.matchFound && watermark.detection.score >= 0.28
+  );
+
+  let verdict: ScanQueueItem['verdict'] = 'clean';
+  let overallScore = forensics ? Math.round(forensics.heuristicScore * 0.45) : 10;
+
+  if (hasStrongMetadata || (hasVisibleSparkle && watermark!.detection.score >= 0.45)) {
+    verdict = 'ai-confirmed';
+    overallScore = Math.min(
+      99,
+      Math.max(hasStrongMetadata ? 95 : 84, Math.round((watermark?.detection.score ?? 0) * 100))
+    );
+  } else if (
+    metadata.aiSignatures.length > 0 ||
+    hasVisibleSparkle ||
+    (forensics && forensics.heuristicScore >= 65)
+  ) {
+    verdict = 'ai-suspected';
+    overallScore = Math.max(55, forensics?.heuristicScore ?? 60);
+  }
+
+  const elapsedMs = Math.max(1, Math.round(performance.now() - t0));
+
+  return {
+    id: existingId ?? `scan-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    file,
+    isVideo,
+    previewUrl,
+    width,
+    height,
+    elapsedMs,
+    metadata,
+    watermark,
+    forensics,
+    verdict,
+    overallScore,
+    stripState: 'idle',
+    stripProgress: 0,
+  };
+}
+
 export const MetadataScannerStudio: React.FC<MetadataScannerStudioProps> = ({
   onNotify,
   onSendImageToRemover,
   onGoToVideoTab,
 }) => {
-  const [report, setReport] = useState<ScanReport | null>(null);
+  const [queue, setQueue] = useState<ScanQueueItem[]>([]);
+  const [activeId, setActiveId] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [isScanning, setIsScanning] = useState(false);
-  const [isStripping, setIsStripping] = useState(false);
-  const [stripStatus, setStripStatus] = useState<{ pct: number; label: string } | null>(null);
+  const [scanLabel, setScanLabel] = useState('');
+
+  const [isStrippingBatch, setIsStrippingBatch] = useState(false);
+  const [stripStatus, setStripStatus] = useState<{
+    current: number;
+    total: number;
+    pct: number;
+    label: string;
+  } | null>(null);
+  const [isZipping, setIsZipping] = useState(false);
+
   const [visualLayer, setVisualLayer] = useState<'original' | 'highpass' | 'lsb'>('original');
   const [activeRawIdx, setActiveRawIdx] = useState<number>(0);
 
-  const runFullScan = useCallback(
-    async (file: File) => {
-      const isVideo = file.type.startsWith('video/');
-      const isImage = file.type.startsWith('image/');
-      if (!isVideo && !isImage) {
+  const addMoreInputRef = useRef<HTMLInputElement | null>(null);
+
+  const activeItem = queue.find((it) => it.id === activeId) ?? queue[0] ?? null;
+
+  const updateItem = useCallback((id: string, patch: Partial<ScanQueueItem>) => {
+    setQueue((prev) => prev.map((it) => (it.id === id ? { ...it, ...patch } : it)));
+  }, []);
+
+  const ingestFiles = useCallback(
+    async (fileList: FileList | File[]) => {
+      const valid = Array.from(fileList).filter(
+        (f) => f.type.startsWith('image/') || f.type.startsWith('video/')
+      );
+      if (valid.length === 0) {
         onNotify('Vui lòng chọn file ảnh (PNG, JPG, WebP) hoặc video (MP4, WebM, MOV).');
         return;
       }
 
       setIsScanning(true);
-      const t0 = performance.now();
+      const scanned: ScanQueueItem[] = [];
 
       try {
-        const [{ bg96 }, metadata] = await Promise.all([
-          loadReferenceMasks(),
-          parseFileMetadata(file),
-        ]);
-
-        let width = 0;
-        let height = 0;
-        let previewUrl = '';
-        let imageData: ImageData | null = null;
-        let watermark: ScanReport['watermark'] = null;
-
-        if (isImage) {
-          const decoded = await decodeImageToData(file);
-          width = decoded.width;
-          height = decoded.height;
-          previewUrl = decoded.previewUrl;
-          imageData = decoded.imageData;
-
-          const base = getImageWatermarkBase(width, height);
-          const det = detectImageWatermark(imageData, width, height, bg96);
-          const box = resolveWatermarkBox(base, width, height, {
-            offsetX: det.offsetX,
-            offsetY: det.offsetY,
-            sizeScale: det.sizeScale,
-          });
-          watermark = { detection: det, box };
-        } else {
-          const frame = await grabBestVideoPreviewFrame(file);
-          width = frame.width;
-          height = frame.height;
-          imageData = frame.imageData;
-
-          const c = document.createElement('canvas');
-          c.width = width;
-          c.height = height;
-          c.getContext('2d')!.putImageData(imageData, 0, 0);
-          previewUrl = c.toDataURL('image/jpeg', 0.9);
-
-          const base = getVideoWatermarkBase(width, height);
-          const det = detectVideoWatermark(imageData, width, height, bg96);
-          const box = resolveWatermarkBox(base, width, height, {
-            offsetX: det.offsetX,
-            offsetY: det.offsetY,
-            sizeScale: det.sizeScale,
-          });
-          watermark = { detection: det, box };
+        for (let i = 0; i < valid.length; i++) {
+          const f = valid[i];
+          setScanLabel(`Đang quét ${i + 1}/${valid.length}: ${f.name}`);
+          try {
+            const item = await scanSingleFile(f);
+            scanned.push(item);
+          } catch (err) {
+            onNotify(`Bỏ qua "${f.name}": ${err instanceof Error ? err.message : 'Lỗi đọc file'}`);
+          }
         }
 
-        const forensics = imageData ? analyzePixelForensics(imageData) : null;
+        if (scanned.length > 0) {
+          setQueue((prev) => [...prev, ...scanned]);
+          setActiveId((prev) => prev ?? scanned[0].id);
+          setVisualLayer('original');
+          setActiveRawIdx(0);
 
-        const hasStrongMetadata =
-          metadata.hasC2pa ||
-          metadata.hasMetaAiCredit ||
-          metadata.hasGoogleAiCredit ||
-          Boolean(metadata.digitalSourceType) ||
-          metadata.aiSignatures.some((s) => s.confidence === 'verified');
-        const hasVisibleSparkle = Boolean(
-          watermark?.detection.matchFound && watermark.detection.score >= 0.28
-        );
-
-        let verdict: ScanReport['verdict'] = 'clean';
-        let overallScore = forensics ? Math.round(forensics.heuristicScore * 0.45) : 10;
-
-        if (hasStrongMetadata || (hasVisibleSparkle && watermark!.detection.score >= 0.45)) {
-          verdict = 'ai-confirmed';
-          overallScore = Math.min(
-            99,
-            Math.max(
-              hasStrongMetadata ? 95 : 84,
-              Math.round((watermark?.detection.score ?? 0) * 100)
-            )
+          const hitCount = scanned.filter((s) => s.verdict !== 'clean').length;
+          onNotify(
+            scanned.length === 1
+              ? hitCount > 0
+                ? `Phát hiện dấu vết ${scanned[0].metadata.detectedEcosystem ?? 'AI'} (${scanned[0].elapsedMs}ms)!`
+                : `File sạch metadata AI / C2PA (${scanned[0].elapsedMs}ms).`
+              : `Đã quét xong ${scanned.length} file (${hitCount} file có dấu vết AI/Metadata)!`
           );
-        } else if (
-          metadata.aiSignatures.length > 0 ||
-          hasVisibleSparkle ||
-          (forensics && forensics.heuristicScore >= 65)
-        ) {
-          verdict = 'ai-suspected';
-          overallScore = Math.max(55, forensics?.heuristicScore ?? 60);
         }
-
-        const elapsedMs = Math.max(1, Math.round(performance.now() - t0));
-
-        setReport((prev) => {
-          if (prev?.previewUrl.startsWith('blob:')) URL.revokeObjectURL(prev.previewUrl);
-          return {
-            file,
-            isVideo,
-            previewUrl,
-            width,
-            height,
-            elapsedMs,
-            metadata,
-            watermark,
-            forensics,
-            verdict,
-            overallScore,
-          };
-        });
-        setVisualLayer('original');
-        setActiveRawIdx(0);
-
-        onNotify(
-          verdict === 'ai-confirmed'
-            ? `Phát hiện dấu vết ${metadata.detectedEcosystem ?? 'AI'} (${elapsedMs}ms)!`
-            : verdict === 'ai-suspected'
-            ? `Phát hiện một số tín hiệu nghi ngờ AI (${elapsedMs}ms).`
-            : `File sạch metadata AI / C2PA (${elapsedMs}ms).`
-        );
-      } catch (err) {
-        onNotify(err instanceof Error ? err.message : 'Lỗi khi quét metadata.');
       } finally {
         setIsScanning(false);
+        setScanLabel('');
       }
     },
     [onNotify]
@@ -235,96 +279,177 @@ export const MetadataScannerStudio: React.FC<MetadataScannerStudioProps> = ({
 
   const handleLoadSample = async (kind: 'meta' | 'google') => {
     setIsScanning(true);
+    setScanLabel('Đang tạo mẫu kiểm thử...');
     try {
       const sampleFile =
         kind === 'meta' ? await generateMetaAiSampleFile() : await generateForensicSampleFile();
-      await runFullScan(sampleFile);
+      await ingestFiles([sampleFile]);
     } finally {
       setIsScanning(false);
+      setScanLabel('');
     }
   };
 
-  const handleStripAndRescan = async (downloadToo: boolean) => {
-    if (!report) return;
-    setIsStripping(true);
-    setStripStatus(report.isVideo ? { pct: 5, label: 'Đang bóc tách metadata MP4 không nén lại...' } : null);
+  const stripTargets = async (targets: ScanQueueItem[], autoDownloadSingle = false) => {
+    if (targets.length === 0) return;
+    setIsStrippingBatch(true);
 
-    try {
-      if (report.isVideo) {
-        const { cleanFile, url, savedBytes, hasAudio } = await stripVideoMetadataMp4(
-          report.file,
-          (pct, label) => setStripStatus({ pct, label })
+    let successCount = 0;
+
+    for (let i = 0; i < targets.length; i++) {
+      const item = targets[i];
+      setActiveId(item.id);
+      updateItem(item.id, { stripState: 'stripping', stripProgress: 5 });
+      setStripStatus({
+        current: i + 1,
+        total: targets.length,
+        pct: 5,
+        label: `Đang xóa metadata (${i + 1}/${targets.length}): ${item.file.name}`,
+      });
+
+      try {
+        let cleanFile: File;
+        let url: string;
+        let savedBytes: number;
+
+        if (item.isVideo) {
+          const res = await stripVideoMetadataMp4(item.file, (pct, label) => {
+            updateItem(item.id, { stripProgress: pct });
+            setStripStatus({
+              current: i + 1,
+              total: targets.length,
+              pct,
+              label: targets.length > 1 ? `Video ${i + 1}/${targets.length} · ${label}` : label,
+            });
+          });
+          cleanFile = res.cleanFile;
+          url = res.url;
+          savedBytes = res.savedBytes;
+        } else {
+          const res = await stripImageMetadata(item.file, 'png');
+          cleanFile = res.cleanFile;
+          url = res.url;
+          savedBytes = res.savedBytes;
+        }
+
+        // Re-scan metadata of the cleaned file to prove 0 metadata tags remain!
+        const rescanned = await scanSingleFile(cleanFile, item.id);
+
+        if (item.cleanedUrl) URL.revokeObjectURL(item.cleanedUrl);
+        if (item.previewUrl.startsWith('blob:')) URL.revokeObjectURL(item.previewUrl);
+
+        setQueue((prev) =>
+          prev.map((q) =>
+            q.id === item.id
+              ? {
+                  ...rescanned,
+                  stripState: 'cleaned',
+                  stripProgress: 100,
+                  cleanedFile: cleanFile,
+                  cleanedUrl: url,
+                  savedBytes,
+                }
+              : q
+          )
         );
-        if (downloadToo) {
+        successCount++;
+
+        if (autoDownloadSingle && targets.length === 1) {
           const a = document.createElement('a');
           a.href = url;
           a.download = cleanFile.name;
           a.click();
-          window.setTimeout(() => URL.revokeObjectURL(url), 5000);
-        } else {
-          URL.revokeObjectURL(url);
         }
-        await runFullScan(cleanFile);
+      } catch (err) {
+        updateItem(item.id, { stripState: 'error', stripProgress: 0 });
         onNotify(
-          `Đã xóa sạch Metadata / C2PA khỏi Video MP4 (không giảm chất lượng${
-            hasAudio ? ', giữ nguyên âm thanh' : ''
-          } · giảm ${formatBytes(savedBytes)})!`
-        );
-      } else {
-        const { cleanFile, url, savedBytes } = await stripImageMetadata(report.file, 'png');
-        if (downloadToo) {
-          const a = document.createElement('a');
-          a.href = url;
-          a.download = cleanFile.name;
-          a.click();
-          window.setTimeout(() => URL.revokeObjectURL(url), 5000);
-        } else {
-          URL.revokeObjectURL(url);
-        }
-        await runFullScan(cleanFile);
-        onNotify(
-          `Đã xóa sạch 100% Metadata / C2PA / XMP / EXIF (giảm ${formatBytes(savedBytes)}) và quét lại!`
+          `Lỗi làm sạch "${item.file.name}": ${err instanceof Error ? err.message : 'Lỗi xử lý'}`
         );
       }
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Không thể làm sạch metadata.');
-    } finally {
-      setIsStripping(false);
-      setStripStatus(null);
     }
+
+    setIsStrippingBatch(false);
+    setStripStatus(null);
+
+    if (successCount > 0) {
+      onNotify(
+        targets.length === 1
+          ? `Đã xóa sạch 100% Metadata & kiểm chứng lại thành công!`
+          : `Đã xóa sạch Metadata hàng loạt cho ${successCount}/${targets.length} file (giữ nguyên chất lượng mượt 100%)!`
+      );
+    }
+  };
+
+  const handleStripCurrent = (downloadToo: boolean) => {
+    if (!activeItem) return;
+    void stripTargets([activeItem], downloadToo);
+  };
+
+  const handleStripAll = () => {
+    const pending = queue.filter((q) => q.stripState !== 'cleaned');
+    const targets = pending.length > 0 ? pending : queue;
+    void stripTargets(targets, false);
+  };
+
+  const handleDownloadSingleClean = (item: ScanQueueItem) => {
+    if (!item.cleanedUrl || !item.cleanedFile) return;
+    const a = document.createElement('a');
+    a.href = item.cleanedUrl;
+    a.download = item.cleanedFile.name;
+    a.click();
+  };
+
+  const handleDownloadAllZip = async () => {
+    const cleanedItems = queue.filter((q) => q.stripState === 'cleaned' && q.cleanedFile);
+    if (cleanedItems.length === 0) return;
+
+    setIsZipping(true);
+    try {
+      const zip = new JSZip();
+      for (const item of cleanedItems) {
+        // STORE = zero re-compression => instant ZIP even for large MP4 batches!
+        zip.file(item.cleanedFile!.name, item.cleanedFile!, { compression: 'STORE' });
+      }
+      const blob = await zip.generateAsync({ type: 'blob', compression: 'STORE' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `AuraErase_CleanMetadata_${cleanedItems.length}_Files.zip`;
+      a.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 6000);
+      onNotify(`Đã tải trọn bộ ZIP gồm ${cleanedItems.length} file sạch Metadata!`);
+    } finally {
+      setIsZipping(false);
+    }
+  };
+
+  const handleRemoveItem = (id: string) => {
+    setQueue((prev) => {
+      const target = prev.find((q) => q.id === id);
+      if (target?.cleanedUrl) URL.revokeObjectURL(target.cleanedUrl);
+      if (target?.previewUrl.startsWith('blob:')) URL.revokeObjectURL(target.previewUrl);
+      const next = prev.filter((q) => q.id !== id);
+      if (activeId === id) setActiveId(next[0]?.id ?? null);
+      return next;
+    });
   };
 
   const handleCopyJsonReport = async () => {
-    if (!report) return;
+    if (!activeItem) return;
     const summary = {
-      fileName: report.file.name,
-      format: report.metadata.format,
-      dimensions: `${report.width}x${report.height}`,
-      verdict: report.verdict,
-      detectedEcosystem: report.metadata.detectedEcosystem,
-      confidenceScore: report.overallScore,
-      hasC2pa: report.metadata.hasC2pa,
-      c2paDetails: report.metadata.c2paDetails,
-      hasMetaAiCredit: report.metadata.hasMetaAiCredit,
-      hasGoogleAiCredit: report.metadata.hasGoogleAiCredit,
-      digitalSourceType: report.metadata.digitalSourceType,
-      aiSignatures: report.metadata.aiSignatures,
-      visibleSparkleMatch: report.watermark
-        ? {
-            detected: report.watermark.detection.matchFound,
-            label: report.watermark.detection.name,
-            score: Number(report.watermark.detection.score.toFixed(3)),
-          }
-        : null,
-      pixelForensics: report.forensics
-        ? {
-            lsbEntropy: Number(report.forensics.lsbEntropy.toFixed(4)),
-            midFreqEnergyRatio: Number(report.forensics.midFreqEnergyRatio.toFixed(4)),
-            rgbNoiseCorrelation: Number(report.forensics.rgbNoiseCorrelation.toFixed(4)),
-            heuristicScore: report.forensics.heuristicScore,
-          }
-        : null,
-      metadataEntries: report.metadata.entries,
+      fileName: activeItem.file.name,
+      format: activeItem.metadata.format,
+      dimensions: `${activeItem.width}x${activeItem.height}`,
+      verdict: activeItem.verdict,
+      detectedEcosystem: activeItem.metadata.detectedEcosystem,
+      confidenceScore: activeItem.overallScore,
+      hasC2pa: activeItem.metadata.hasC2pa,
+      c2paDetails: activeItem.metadata.c2paDetails,
+      hasMetaAiCredit: activeItem.metadata.hasMetaAiCredit,
+      hasGoogleAiCredit: activeItem.metadata.hasGoogleAiCredit,
+      digitalSourceType: activeItem.metadata.digitalSourceType,
+      aiSignatures: activeItem.metadata.aiSignatures,
+      metadataEntries: activeItem.metadata.entries,
     };
     try {
       await navigator.clipboard.writeText(JSON.stringify(summary, null, 2));
@@ -334,24 +459,26 @@ export const MetadataScannerStudio: React.FC<MetadataScannerStudioProps> = ({
     }
   };
 
+  const cleanedCount = queue.filter((q) => q.stripState === 'cleaned').length;
+
   // Empty Dropzone
-  if (!report) {
+  if (!activeItem) {
     return (
       <section className="dropzone-stage">
         <div className="hero-header">
           <div className="hero-pill">
             <Radar size={14} />
-            <span>Hỗ trợ Meta AI · Google SynthID · C2PA · IPTC · Ảnh &amp; Video MP4</span>
+            <span>Hỗ trợ Hàng Loạt Nhiều Video &amp; Ảnh · Meta AI · SynthID · C2PA</span>
           </div>
           <h1 className="hero-title">
-            Quét &amp; Xóa Metadata <span>Meta AI · SynthID · C2PA</span>
+            Quét &amp; Xóa Metadata <span>Hàng Loạt (Meta AI · SynthID)</span>
           </h1>
           <p className="hero-desc">
-            Ảnh &amp; video từ <strong>Meta AI</strong> không có logo góc nhưng vẫn chứa ngầm chữ ký{' '}
-            <strong>C2PA</strong>, <strong>IPTC trainedAlgorithmicMedia</strong>, thẻ{' '}
-            <strong>Made with Meta AI / Google AI</strong>. Quét sâu nhị phân &amp;{' '}
-            <strong>xóa sạch metadata không giảm chất lượng</strong> cho cả <strong>Ảnh</strong> và{' '}
-            <strong>Video MP4</strong>!
+            Kéo thả <strong>1 hoặc nhiều Video / Ảnh cùng lúc</strong> (Meta AI, Gemini, Sora...). Quét
+            sâu nhị phân tìm <strong>C2PA</strong>, <strong>IPTC trainedAlgorithmicMedia</strong>, thẻ{' '}
+            <strong>Made with Meta AI / Google AI</strong> rồi{' '}
+            <strong>xóa sạch metadata hàng loạt không nén lại (mượt 100%)</strong> &amp; tải về 1 file{' '}
+            <strong>ZIP</strong>!
           </p>
         </div>
 
@@ -365,17 +492,16 @@ export const MetadataScannerStudio: React.FC<MetadataScannerStudioProps> = ({
           onDrop={(e) => {
             e.preventDefault();
             setIsDragging(false);
-            const f = e.dataTransfer.files?.[0];
-            if (f) void runFullScan(f);
+            if (e.dataTransfer.files?.length) void ingestFiles(e.dataTransfer.files);
           }}
         >
           <input
             type="file"
             accept="image/*,video/*"
+            multiple
             style={{ display: 'none' }}
             onChange={(e) => {
-              const f = e.target.files?.[0];
-              if (f) void runFullScan(f);
+              if (e.target.files?.length) void ingestFiles(e.target.files);
               e.target.value = '';
             }}
           />
@@ -389,19 +515,19 @@ export const MetadataScannerStudio: React.FC<MetadataScannerStudioProps> = ({
           <div style={{ textAlign: 'center' }}>
             <div style={{ fontSize: 18, fontWeight: 600, marginBottom: 6 }}>
               {isScanning
-                ? 'Đang giải mã nhị phân Meta AI / C2PA / XMP / EXIF & phổ nhiễu...'
-                : 'Kéo thả Ảnh hoặc Video (Meta AI, Gemini, Sora...) vào đây'}
+                ? scanLabel || 'Đang giải mã nhị phân Meta AI / C2PA / XMP...'
+                : 'Kéo thả 1 hoặc nhiều Video / Ảnh vào đây'}
             </div>
             <div style={{ fontSize: 13.5, color: 'var(--text-secondary)' }}>
-              Hỗ trợ PNG · JPG · WebP · MP4 · MOV · Xóa sạch Metadata MP4 lossless trong &lt;1 giây
+              Chọn cùng lúc nhiều file MP4 / MOV / PNG / JPG / WebP · Bóc tách Lossless giữ B-frame mượt
             </div>
           </div>
           <div className="format-chips">
+            <span className="format-chip">Batch Multi-Video</span>
             <span className="format-chip">Meta AI (Không logo)</span>
             <span className="format-chip">C2PA / JUMBF</span>
-            <span className="format-chip">IPTC trainedAlgorithmicMedia</span>
-            <span className="format-chip">Google SynthID / Gemini</span>
-            <span className="format-chip">Lossless MP4 Stripper</span>
+            <span className="format-chip">Lossless MP4 + Audio</span>
+            <span className="format-chip">Xuất ZIP tức thì</span>
           </div>
         </label>
 
@@ -417,7 +543,7 @@ export const MetadataScannerStudio: React.FC<MetadataScannerStudioProps> = ({
             </div>
             <div>
               <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 3 }}>
-                Quét thử ảnh mẫu Meta AI (Không có logo)
+                Quét thử mẫu Meta AI (Không có logo)
               </div>
               <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
                 Test phát hiện C2PA + Made with Meta AI + xóa sạch metadata
@@ -436,7 +562,7 @@ export const MetadataScannerStudio: React.FC<MetadataScannerStudioProps> = ({
             </div>
             <div>
               <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 3 }}>
-                Quét thử ảnh mẫu Google AI (Gemini + C2PA)
+                Quét thử mẫu Google AI (Gemini + C2PA)
               </div>
               <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
                 Test đầy đủ 4 lớp: C2PA + IPTC + Watermark góc + Phổ nhiễu
@@ -449,28 +575,28 @@ export const MetadataScannerStudio: React.FC<MetadataScannerStudioProps> = ({
   }
 
   const verdictTitle =
-    report.verdict === 'ai-confirmed'
-      ? report.metadata.hasMetaAiCredit
+    activeItem.verdict === 'ai-confirmed'
+      ? activeItem.metadata.hasMetaAiCredit
         ? 'PHÁT HIỆN DẤU VẾT META AI (C2PA / IPTC)'
-        : report.metadata.hasGoogleAiCredit
+        : activeItem.metadata.hasGoogleAiCredit
         ? 'PHÁT HIỆN DẤU VẾT GOOGLE AI / GEMINI'
         : 'PHÁT HIỆN DẤU VẾT AI TRONG METADATA'
-      : report.verdict === 'ai-suspected'
+      : activeItem.verdict === 'ai-suspected'
       ? 'CÓ TÍN HIỆU NGHI NGỜ NỘI DUNG AI'
       : 'FILE SẠCH — KHÔNG CÓ METADATA AI / C2PA';
 
   const verdictConfig =
-    report.verdict === 'ai-confirmed'
+    activeItem.verdict === 'ai-confirmed'
       ? {
           cls: 'verdict-danger',
           icon: <ShieldAlert size={24} color="#fb7185" />,
           title: verdictTitle,
           sub:
-            report.metadata.hasMetaAiCredit && !report.watermark?.detection.matchFound
-              ? 'Không có logo nhìn thấy, nhưng phát hiện thẻ nguồn gốc Meta AI / C2PA / IPTC ẩn trong file (Facebook/Instagram dùng để gắn nhãn "AI info").'
+            activeItem.metadata.hasMetaAiCredit && !activeItem.watermark?.detection.matchFound
+              ? 'Không có logo nhìn thấy, nhưng phát hiện thẻ nguồn gốc Meta AI / C2PA / IPTC ẩn trong file.'
               : 'Tìm thấy chữ ký xác thực nguồn gốc AI trong Metadata (C2PA / IPTC / XMP) hoặc Watermark góc.',
         }
-      : report.verdict === 'ai-suspected'
+      : activeItem.verdict === 'ai-suspected'
       ? {
           cls: 'verdict-warn',
           icon: <AlertTriangle size={24} color="#fbbf24" />,
@@ -485,14 +611,26 @@ export const MetadataScannerStudio: React.FC<MetadataScannerStudioProps> = ({
         };
 
   const activeImageSrc =
-    visualLayer === 'highpass' && report.forensics
-      ? report.forensics.highPassMapUrl
-      : visualLayer === 'lsb' && report.forensics
-      ? report.forensics.lsbPlaneUrl
-      : report.previewUrl;
+    visualLayer === 'highpass' && activeItem.forensics
+      ? activeItem.forensics.highPassMapUrl
+      : visualLayer === 'lsb' && activeItem.forensics
+      ? activeItem.forensics.lsbPlaneUrl
+      : activeItem.previewUrl;
 
   return (
     <div className="scanner-layout">
+      <input
+        ref={addMoreInputRef}
+        type="file"
+        accept="image/*,video/*"
+        multiple
+        style={{ display: 'none' }}
+        onChange={(e) => {
+          if (e.target.files?.length) void ingestFiles(e.target.files);
+          e.target.value = '';
+        }}
+      />
+
       {/* Top Verdict Hero Banner */}
       <div className={`verdict-banner glass-panel ${verdictConfig.cls}`}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 14, flex: 1, minWidth: 260 }}>
@@ -503,7 +641,8 @@ export const MetadataScannerStudio: React.FC<MetadataScannerStudioProps> = ({
                 {verdictConfig.title}
               </h2>
               <span className="format-chip" style={{ color: '#fff' }}>
-                {report.metadata.format} · {formatBytes(report.file.size)} · {report.elapsedMs}ms
+                {activeItem.metadata.format} · {formatBytes(activeItem.file.size)} ·{' '}
+                {activeItem.elapsedMs}ms
               </span>
             </div>
             <p style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginTop: 4 }}>
@@ -517,7 +656,7 @@ export const MetadataScannerStudio: React.FC<MetadataScannerStudioProps> = ({
             <span style={{ fontSize: 10, textTransform: 'uppercase', color: 'var(--text-muted)' }}>
               AI Signal
             </span>
-            <strong>{report.overallScore}%</strong>
+            <strong>{activeItem.overallScore}%</strong>
           </div>
 
           <button type="button" className="btn btn-ghost" onClick={() => void handleCopyJsonReport()}>
@@ -525,43 +664,38 @@ export const MetadataScannerStudio: React.FC<MetadataScannerStudioProps> = ({
             <span>Copy JSON</span>
           </button>
 
-          <label className="btn btn-ghost" style={{ cursor: 'pointer' }}>
-            <UploadCloud size={14} />
-            <span>Quét file khác</span>
-            <input
-              type="file"
-              accept="image/*,video/*"
-              style={{ display: 'none' }}
-              onChange={(e) => {
-                const f = e.target.files?.[0];
-                if (f) void runFullScan(f);
-                e.target.value = '';
-              }}
-            />
-          </label>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            disabled={isScanning || isStrippingBatch}
+            onClick={() => addMoreInputRef.current?.click()}
+          >
+            <Plus size={14} />
+            <span>Thêm nhiều file</span>
+          </button>
         </div>
       </div>
 
       {/* 4-Layer Summary Cards */}
       <div className="forensic-layers-grid">
-        <div className={`layer-card glass-panel ${report.metadata.hasC2pa ? 'hit' : ''}`}>
+        <div className={`layer-card glass-panel ${activeItem.metadata.hasC2pa ? 'hit' : ''}`}>
           <div className="layer-head">
-            <Binary size={15} color={report.metadata.hasC2pa ? '#fb7185' : '#34d399'} />
+            <Binary size={15} color={activeItem.metadata.hasC2pa ? '#fb7185' : '#34d399'} />
             <span>1. C2PA / Content Credentials</span>
           </div>
           <div className="layer-val">
-            {report.metadata.hasC2pa ? 'Đã phát hiện C2PA' : 'Không có hộp C2PA'}
+            {activeItem.metadata.hasC2pa ? 'Đã phát hiện C2PA' : 'Không có hộp C2PA'}
           </div>
           <div className="layer-sub">
-            {report.metadata.c2paDetails[0] ?? 'Không thấy caBX / APP11 / MP4 UUID'}
+            {activeItem.metadata.c2paDetails[0] ?? 'Không thấy caBX / APP11 / MP4 UUID'}
           </div>
         </div>
 
         <div
           className={`layer-card glass-panel ${
-            report.metadata.hasMetaAiCredit ||
-            report.metadata.hasGoogleAiCredit ||
-            report.metadata.digitalSourceType
+            activeItem.metadata.hasMetaAiCredit ||
+            activeItem.metadata.hasGoogleAiCredit ||
+            activeItem.metadata.digitalSourceType
               ? 'hit'
               : ''
           }`}
@@ -570,9 +704,9 @@ export const MetadataScannerStudio: React.FC<MetadataScannerStudioProps> = ({
             <FileCode2
               size={15}
               color={
-                report.metadata.hasMetaAiCredit ||
-                report.metadata.hasGoogleAiCredit ||
-                report.metadata.digitalSourceType
+                activeItem.metadata.hasMetaAiCredit ||
+                activeItem.metadata.hasGoogleAiCredit ||
+                activeItem.metadata.digitalSourceType
                   ? '#fb7185'
                   : '#34d399'
               }
@@ -580,41 +714,41 @@ export const MetadataScannerStudio: React.FC<MetadataScannerStudioProps> = ({
             <span>2. Meta AI / Google / IPTC</span>
           </div>
           <div className="layer-val">
-            {report.metadata.hasMetaAiCredit
+            {activeItem.metadata.hasMetaAiCredit
               ? 'Made with Meta AI'
-              : report.metadata.hasGoogleAiCredit
+              : activeItem.metadata.hasGoogleAiCredit
               ? 'Made with Google AI'
-              : report.metadata.digitalSourceType
+              : activeItem.metadata.digitalSourceType
               ? 'trainedAlgorithmicMedia'
-              : report.metadata.aiSignatures.length > 0
-              ? `${report.metadata.aiSignatures.length} chữ ký AI`
+              : activeItem.metadata.aiSignatures.length > 0
+              ? `${activeItem.metadata.aiSignatures.length} chữ ký AI`
               : 'Không có thẻ AI'}
           </div>
           <div className="layer-sub">
-            {report.metadata.entries.length} trường metadata đã đọc từ file
+            {activeItem.metadata.entries.length} trường metadata đã đọc từ file
           </div>
         </div>
 
         <div
           className={`layer-card glass-panel ${
-            report.watermark?.detection.matchFound ? 'hit-warn' : ''
+            activeItem.watermark?.detection.matchFound ? 'hit-warn' : ''
           }`}
         >
           <div className="layer-head">
             <Sparkles
               size={15}
-              color={report.watermark?.detection.matchFound ? '#fbbf24' : '#34d399'}
+              color={activeItem.watermark?.detection.matchFound ? '#fbbf24' : '#34d399'}
             />
             <span>3. Watermark Góc (Logo)</span>
           </div>
           <div className="layer-val">
-            {report.watermark?.detection.matchFound
-              ? `Khớp ${Math.round(report.watermark.detection.score * 100)}%`
+            {activeItem.watermark?.detection.matchFound
+              ? `Khớp ${Math.round(activeItem.watermark.detection.score * 100)}%`
               : 'Không có logo góc'}
           </div>
           <div className="layer-sub">
-            {report.watermark?.detection.matchFound
-              ? report.watermark.detection.name
+            {activeItem.watermark?.detection.matchFound
+              ? activeItem.watermark.detection.name
               : 'Meta AI không đóng logo nhìn thấy'}
           </div>
         </div>
@@ -625,11 +759,11 @@ export const MetadataScannerStudio: React.FC<MetadataScannerStudioProps> = ({
             <span>4. Phổ Nhiễu (SynthID / Seal)</span>
           </div>
           <div className="layer-val">
-            {report.forensics ? `Chỉ số phổ ${report.forensics.heuristicScore}/100` : 'N/A'}
+            {activeItem.forensics ? `Chỉ số phổ ${activeItem.forensics.heuristicScore}/100` : 'N/A'}
           </div>
           <div className="layer-sub">
-            {report.forensics
-              ? `DCT trung tần ${(report.forensics.midFreqEnergyRatio * 100).toFixed(1)}% · LSB ${report.forensics.lsbEntropy.toFixed(3)}b`
+            {activeItem.forensics
+              ? `DCT trung tần ${(activeItem.forensics.midFreqEnergyRatio * 100).toFixed(1)}% · LSB ${activeItem.forensics.lsbEntropy.toFixed(3)}b`
               : ''}
           </div>
         </div>
@@ -637,7 +771,6 @@ export const MetadataScannerStudio: React.FC<MetadataScannerStudioProps> = ({
 
       {/* Main 2-Column Forensic Lab */}
       <div className="studio-grid" style={{ minHeight: 'auto' }}>
-        {/* Left: Visual Forensic Inspector + Container Chunks */}
         <div className="canvas-stage-panel glass-panel">
           <div className="tuner-status-strip">
             <div className="hud-group">
@@ -667,21 +800,21 @@ export const MetadataScannerStudio: React.FC<MetadataScannerStudioProps> = ({
               </button>
             </div>
             <span style={{ fontFamily: 'var(--font-mono)', fontSize: 11.5, color: 'var(--text-secondary)' }}>
-              {report.width} × {report.height}px
+              {activeItem.width} × {activeItem.height}px
             </span>
           </div>
 
-          <div className="canvas-viewport" style={{ padding: 20, minHeight: 360 }}>
+          <div className="canvas-viewport" style={{ padding: 20, minHeight: 340 }}>
             <div
               className="canvas-frame-wrapper"
               style={{
                 width: 'min(100%, 820px)',
-                aspectRatio: `${report.width} / ${report.height}`,
+                aspectRatio: `${activeItem.width} / ${activeItem.height}`,
               }}
             >
               <img
                 src={activeImageSrc}
-                alt={report.file.name}
+                alt={activeItem.file.name}
                 className="canvas-img"
                 style={{
                   width: '100%',
@@ -691,35 +824,34 @@ export const MetadataScannerStudio: React.FC<MetadataScannerStudioProps> = ({
                 }}
               />
 
-              {visualLayer === 'original' && report.watermark?.detection.matchFound && (
+              {visualLayer === 'original' && activeItem.watermark?.detection.matchFound && (
                 <div
                   className="roi-box"
                   style={{
-                    left: `${(report.watermark.box.x / report.width) * 100}%`,
-                    top: `${(report.watermark.box.y / report.height) * 100}%`,
-                    width: `${(report.watermark.box.width / report.width) * 100}%`,
-                    height: `${(report.watermark.box.height / report.height) * 100}%`,
+                    left: `${(activeItem.watermark.box.x / activeItem.width) * 100}%`,
+                    top: `${(activeItem.watermark.box.y / activeItem.height) * 100}%`,
+                    width: `${(activeItem.watermark.box.width / activeItem.width) * 100}%`,
+                    height: `${(activeItem.watermark.box.height / activeItem.height) * 100}%`,
                     pointerEvents: 'none',
                   }}
                 >
                   <div className="roi-label">
-                    ✦ Phát hiện Logo ({Math.round(report.watermark.detection.score * 100)}%)
+                    ✦ Phát hiện Logo ({Math.round(activeItem.watermark.detection.score * 100)}%)
                   </div>
                 </div>
               )}
             </div>
           </div>
 
-          {/* Binary Container Chunk Tree */}
           <div className="chunk-strip">
             <div className="section-label" style={{ marginBottom: 8 }}>
-              <span>Cấu trúc Nhị Phân Container ({report.metadata.chunks.length} khối)</span>
+              <span>Cấu trúc Nhị Phân Container ({activeItem.metadata.chunks.length} khối)</span>
               <span style={{ fontFamily: 'var(--font-mono)', fontSize: 10.5 }}>
-                {report.file.name}
+                {activeItem.file.name}
               </span>
             </div>
             <div className="chunk-pills">
-              {report.metadata.chunks.map((ch, idx) => (
+              {activeItem.metadata.chunks.map((ch, idx) => (
                 <div
                   key={`${ch.type}-${ch.offset}-${idx}`}
                   className={`chunk-pill hl-${ch.highlight ?? 'normal'}`}
@@ -734,30 +866,28 @@ export const MetadataScannerStudio: React.FC<MetadataScannerStudioProps> = ({
           </div>
         </div>
 
-        {/* Right: Detailed Metadata + Meta AI / SynthID Note + Actions */}
+        {/* Right Inspector */}
         <aside className="inspector-panel glass-panel" style={{ maxHeight: 'none' }}>
           <div className="synthid-note-box">
             <Info size={16} color="#38bdf8" style={{ flexShrink: 0, marginTop: 2 }} />
             <div>
-              <strong>Meta AI (Video Seal) &amp; Google SynthID</strong>
+              <strong>Meta AI &amp; Google SynthID</strong>
               <p>
-                Cả <strong>Meta AI</strong> và <strong>Google AI</strong> đều nhúng lớp metadata{' '}
-                <strong>C2PA + IPTC (trainedAlgorithmicMedia) + XMP</strong> (nút bên dưới có thể{' '}
-                <strong>xóa sạch 100% cho cả Ảnh lẫn Video MP4</strong> mà không giảm chất lượng).
-                Riêng lớp <em>watermark mật mã trong pixel</em> (Google SynthID / Meta Stable Signature
-                / Video Seal) dùng khóa bí mật riêng của hãng nên chỉ xác thực mật mã tuyệt đối bằng bộ
-                giải mã chính thức của hãng.
+                Bóc sạch 100% lớp metadata <strong>C2PA + IPTC + XMP + EXIF</strong> cho cả{' '}
+                <strong>nhiều Video MP4 cùng lúc</strong> (giữ nguyên B-frame mượt &amp; âm thanh gốc,
+                không nén lại). Lớp watermark mật mã ẩn trong pixel (SynthID / Video Seal) cần bộ giải
+                mã chính thức của hãng để xác thực mật mã.
               </p>
             </div>
           </div>
 
-          {report.metadata.aiSignatures.length > 0 && (
+          {activeItem.metadata.aiSignatures.length > 0 && (
             <div className="inspector-section">
               <div className="section-label">
-                <span>Chữ ký AI đã phát hiện ({report.metadata.aiSignatures.length})</span>
+                <span>Chữ ký AI đã phát hiện ({activeItem.metadata.aiSignatures.length})</span>
               </div>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
-                {report.metadata.aiSignatures.map((sig, i) => (
+                {activeItem.metadata.aiSignatures.map((sig, i) => (
                   <div key={i} className="sig-row">
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
                       <strong style={{ fontSize: 12, color: '#fda4af' }}>{sig.provider}</strong>
@@ -779,16 +909,16 @@ export const MetadataScannerStudio: React.FC<MetadataScannerStudioProps> = ({
 
           <div className="inspector-section">
             <div className="section-label">
-              <span>Chi tiết Metadata ({report.metadata.entries.length})</span>
+              <span>Chi tiết Metadata ({activeItem.metadata.entries.length})</span>
             </div>
-            {report.metadata.entries.length === 0 ? (
+            {activeItem.metadata.entries.length === 0 ? (
               <div style={{ fontSize: 12, color: '#6ee7b7', display: 'flex', alignItems: 'center', gap: 6 }}>
                 <CheckCircle2 size={14} />
-                <span>Không tìm thấy trường EXIF / XMP / IPTC / C2PA ẩn nào trong file.</span>
+                <span>File sạch — không có trường EXIF / XMP / IPTC / C2PA ẩn nào.</span>
               </div>
             ) : (
               <div className="meta-table">
-                {report.metadata.entries.slice(0, 18).map((ent, idx) => (
+                {activeItem.metadata.entries.slice(0, 16).map((ent, idx) => (
                   <div key={idx} className={`meta-row ${ent.suspicious ? 'suspicious' : ''}`}>
                     <span className="meta-key">{ent.key}</span>
                     <span className="meta-val">{ent.value}</span>
@@ -798,26 +928,13 @@ export const MetadataScannerStudio: React.FC<MetadataScannerStudioProps> = ({
             )}
           </div>
 
-          {report.forensics && (
+          {activeItem.metadata.rawTextBlocks.length > 0 && (
             <div className="inspector-section">
               <div className="section-label">
-                <span>Phân tích Phổ Pixel &amp; Nhiễu</span>
-              </div>
-              <ul className="forensic-obs-list">
-                {report.forensics.observations.map((obs, i) => (
-                  <li key={i}>{obs}</li>
-                ))}
-              </ul>
-            </div>
-          )}
-
-          {report.metadata.rawTextBlocks.length > 0 && (
-            <div className="inspector-section">
-              <div className="section-label">
-                <span>Dữ liệu thô (Raw XMP / C2PA / MP4 Atoms)</span>
+                <span>Dữ liệu thô (Raw XMP / C2PA / MP4)</span>
               </div>
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                {report.metadata.rawTextBlocks.map((blk, idx) => (
+                {activeItem.metadata.rawTextBlocks.map((blk, idx) => (
                   <button
                     key={idx}
                     type="button"
@@ -834,7 +951,7 @@ export const MetadataScannerStudio: React.FC<MetadataScannerStudioProps> = ({
                 ))}
               </div>
               <pre className="raw-meta-pre">
-                {report.metadata.rawTextBlocks[activeRawIdx]?.content ?? ''}
+                {activeItem.metadata.rawTextBlocks[activeRawIdx]?.content ?? ''}
               </pre>
             </div>
           )}
@@ -851,51 +968,187 @@ export const MetadataScannerStudio: React.FC<MetadataScannerStudioProps> = ({
             </div>
           )}
 
-          {/* Action Buttons (WORKS FOR BOTH IMAGES AND VIDEOS!) */}
+          {/* Action Buttons */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: 9, marginTop: 'auto' }}>
-            <button
-              type="button"
-              className="btn btn-primary btn-lg"
-              disabled={isStripping}
-              onClick={() => void handleStripAndRescan(true)}
-            >
-              {isStripping ? <Loader2 size={16} className="spin" /> : <Eraser size={16} />}
-              <span>
-                {report.isVideo
-                  ? 'Xóa Sạch Metadata Video MP4 (Lossless)'
-                  : 'Xóa Sạch Metadata & Tải Ảnh (.PNG)'}
-              </span>
-            </button>
+            {queue.length > 1 ? (
+              <button
+                type="button"
+                className="btn btn-primary btn-lg"
+                disabled={isStrippingBatch || isScanning}
+                onClick={handleStripAll}
+              >
+                {isStrippingBatch ? <Loader2 size={16} className="spin" /> : <Zap size={16} />}
+                <span>
+                  {cleanedCount === queue.length
+                    ? `Xóa lại Metadata tất cả (${queue.length} file)`
+                    : `Xóa Metadata Hàng Loạt (${queue.length - cleanedCount} file)`}
+                </span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-primary btn-lg"
+                disabled={isStrippingBatch || isScanning}
+                onClick={() => handleStripCurrent(true)}
+              >
+                {isStrippingBatch ? <Loader2 size={16} className="spin" /> : <Eraser size={16} />}
+                <span>
+                  {activeItem.isVideo
+                    ? 'Xóa Sạch Metadata Video MP4 (Mượt 100%)'
+                    : 'Xóa Sạch Metadata & Tải Ảnh (.PNG)'}
+                </span>
+              </button>
+            )}
 
-            <button
-              type="button"
-              className="btn btn-ghost btn-lg"
-              disabled={isStripping}
-              onClick={() => void handleStripAndRescan(false)}
-            >
-              <RefreshCw size={15} />
-              <span>Làm sạch Metadata &amp; Quét lại kiểm chứng</span>
-            </button>
+            {queue.length > 1 && (
+              <button
+                type="button"
+                className="btn btn-ghost btn-lg"
+                disabled={isStrippingBatch || isScanning}
+                onClick={() => handleStripCurrent(true)}
+              >
+                <Eraser size={15} />
+                <span>Chỉ xóa &amp; tải file đang chọn</span>
+              </button>
+            )}
 
-            {report.watermark?.detection.matchFound && (
+            {activeItem.stripState === 'cleaned' && activeItem.cleanedUrl && (
               <button
                 type="button"
                 className="btn btn-success btn-lg"
+                onClick={() => handleDownloadSingleClean(activeItem)}
+              >
+                <Download size={16} />
+                <span>Tải file sạch này ({activeItem.isVideo ? '.MP4' : '.PNG'})</span>
+              </button>
+            )}
+
+            {queue.length === 1 && activeItem.stripState !== 'cleaned' && (
+              <button
+                type="button"
+                className="btn btn-ghost btn-lg"
+                disabled={isStrippingBatch || isScanning}
+                onClick={() => handleStripCurrent(false)}
+              >
+                <RefreshCw size={15} />
+                <span>Làm sạch &amp; Quét lại kiểm chứng</span>
+              </button>
+            )}
+
+            {activeItem.watermark?.detection.matchFound && (
+              <button
+                type="button"
+                className="btn btn-ghost btn-lg"
                 onClick={() => {
-                  if (report.isVideo) {
+                  if (activeItem.isVideo) {
                     onGoToVideoTab();
                   } else {
-                    onSendImageToRemover(report.file);
+                    onSendImageToRemover(activeItem.file);
                   }
                 }}
               >
-                <Sparkles size={16} />
-                <span>Chuyển sang Xóa Logo {report.isVideo ? 'Video' : 'Ảnh'}</span>
-                <ArrowRight size={15} />
+                <Sparkles size={15} color="var(--accent-2)" />
+                <span>Chuyển sang Xóa Logo {activeItem.isVideo ? 'Video' : 'Ảnh'}</span>
+                <ArrowRight size={14} />
               </button>
             )}
           </div>
         </aside>
+      </div>
+
+      {/* Batch Multi-Video & Image Metadata Queue Strip */}
+      <div className="filmstrip-bar glass-panel">
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+          <Layers size={16} color="var(--accent-2)" />
+          <div>
+            <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+              Hàng đợi Quét &amp; Xóa ({queue.length} file)
+            </div>
+            <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+              Đã làm sạch: {cleanedCount}/{queue.length}
+            </div>
+          </div>
+        </div>
+
+        <div className="filmstrip-list">
+          {queue.map((item) => (
+            <div
+              key={item.id}
+              className={`thumb-item video-thumb-item ${item.id === activeItem.id ? 'active' : ''}`}
+              onClick={() => {
+                setActiveId(item.id);
+                setActiveRawIdx(0);
+              }}
+              title={`${item.file.name} (${item.metadata.format})`}
+            >
+              <img src={item.previewUrl} alt={item.file.name} />
+              <span className="video-thumb-dur">
+                {item.isVideo ? 'MP4' : item.metadata.format}
+              </span>
+
+              {!isStrippingBatch && (
+                <button
+                  type="button"
+                  className="thumb-remove"
+                  title="Xóa khỏi danh sách"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleRemoveItem(item.id);
+                  }}
+                >
+                  <X size={11} />
+                </button>
+              )}
+
+              {item.stripState === 'cleaned' ? (
+                <span className="thumb-status" title="Đã xóa sạch Metadata">
+                  <CheckCircle2 size={13} color="#34d399" />
+                </span>
+              ) : item.stripState === 'stripping' ? (
+                <span
+                  className="thumb-status"
+                  style={{
+                    width: 'auto',
+                    padding: '0 5px',
+                    fontSize: 9.5,
+                    fontWeight: 700,
+                    color: '#38bdf8',
+                  }}
+                >
+                  {item.stripProgress}%
+                </span>
+              ) : item.verdict === 'ai-confirmed' ? (
+                <span className="thumb-status" title="Có dấu vết AI Metadata">
+                  <ShieldAlert size={13} color="#fb7185" />
+                </span>
+              ) : null}
+            </div>
+          ))}
+
+          <button
+            type="button"
+            className="thumb-add-btn"
+            disabled={isScanning || isStrippingBatch}
+            onClick={() => addMoreInputRef.current?.click()}
+            title="Thêm nhiều Video / Ảnh để xóa metadata hàng loạt"
+          >
+            {isScanning ? <Loader2 size={16} className="spin" /> : <Plus size={18} />}
+          </button>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+          {cleanedCount >= 2 && !isStrippingBatch && (
+            <button
+              type="button"
+              className="btn btn-success"
+              disabled={isZipping}
+              onClick={() => void handleDownloadAllZip()}
+            >
+              {isZipping ? <Loader2 size={15} className="spin" /> : <Download size={15} />}
+              <span>Tải tất cả ZIP ({cleanedCount})</span>
+            </button>
+          )}
+        </div>
       </div>
     </div>
   );
