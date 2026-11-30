@@ -378,3 +378,84 @@ export async function generateForensicSampleFile(): Promise<File> {
 
   return new File([merged], 'google_ai_synthid_c2pa_sample.png', { type: 'image/png' });
 }
+
+
+/**
+ * Generates a realistic Meta AI sample PNG (NO visible corner logo!) embedded with
+ * real Meta AI IPTC/XMP ("Made with Meta AI" / "Imagined with AI" / trainedAlgorithmicMedia)
+ * and C2PA caBX Content Credentials so users can test scanning & stripping Meta AI files!
+ */
+export async function generateMetaAiSampleFile(): Promise<File> {
+  const width = 1280;
+  const height = 840;
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d')!;
+
+  // Rich sunset architectural dreamscape (zero visible watermark in any corner!)
+  const sky = ctx.createLinearGradient(0, 0, width, height);
+  sky.addColorStop(0, '#0f172a');
+  sky.addColorStop(0.45, '#3b1d5e');
+  sky.addColorStop(0.75, '#be185d');
+  sky.addColorStop(1, '#fb923c');
+  ctx.fillStyle = sky;
+  ctx.fillRect(0, 0, width, height);
+
+  const sun = ctx.createRadialGradient(width * 0.5, height * 0.52, 20, width * 0.5, height * 0.52, 290);
+  sun.addColorStop(0, 'rgba(255, 237, 213, 0.95)');
+  sun.addColorStop(0.45, 'rgba(251, 146, 60, 0.55)');
+  sun.addColorStop(1, 'rgba(190, 24, 93, 0)');
+  ctx.fillStyle = sun;
+  ctx.fillRect(0, 0, width, height);
+
+  // Abstract desert dunes foreground
+  ctx.fillStyle = '#1e1033';
+  ctx.beginPath();
+  ctx.moveTo(0, height);
+  for (let x = 0; x <= width; x += 24) {
+    ctx.lineTo(x, height * 0.68 + Math.sin(x * 0.005) * 48 + Math.cos(x * 0.011) * 20);
+  }
+  ctx.lineTo(width, height);
+  ctx.closePath();
+  ctx.fill();
+
+  const blob = await new Promise<Blob>((r) => canvas.toBlob((b) => r(b!), 'image/png'));
+  const raw = new Uint8Array(await blob.arrayBuffer());
+
+  const encoder = new TextEncoder();
+  const xmpXml = `<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+    <rdf:Description
+      xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/"
+      xmlns:iptcExt="http://iptc.org/std/Iptc4xmpExt/2008-02-29/"
+      xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+      photoshop:Credit="Made with Meta AI"
+      xmp:CreatorTool="Meta AI · Imagine (Emu)"
+      iptcExt:DigitalSourceType="http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia" />
+  </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>`;
+
+  const itxtHeader = encoder.encode('XML:com.adobe.xmp\0\0\0\0\0');
+  const itxtBody = encoder.encode(xmpXml);
+  const itxtData = new Uint8Array(itxtHeader.length + itxtBody.length);
+  itxtData.set(itxtHeader, 0);
+  itxtData.set(itxtBody, itxtHeader.length);
+  const itxtChunk = makePngChunk('iTXt', itxtData);
+
+  const cabxPayload = encoder.encode(
+    'jumb c2pa claim_generator: Meta_Platforms_Imagine_AI/2.0 c2pa.actions c2pa.created Imagined with AI trainedAlgorithmicMedia'
+  );
+  const cabxChunk = makePngChunk('caBX', cabxPayload);
+
+  const insertPos = 33;
+  const merged = new Uint8Array(raw.length + itxtChunk.length + cabxChunk.length);
+  merged.set(raw.subarray(0, insertPos), 0);
+  merged.set(itxtChunk, insertPos);
+  merged.set(cabxChunk, insertPos + itxtChunk.length);
+  merged.set(raw.subarray(insertPos), insertPos + itxtChunk.length + cabxChunk.length);
+
+  return new File([merged], 'meta_ai_no_logo_c2pa_sample.png', { type: 'image/png' });
+}

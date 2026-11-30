@@ -2,15 +2,12 @@
  * 100% Client-Side Binary Metadata, C2PA / Content Credentials, XMP, IPTC, EXIF,
  * and Container Chunk Parser for PNG, JPEG, WebP, and MP4/MOV files.
  *
- * Detects:
+ * Specialized detection for:
+ * - Meta AI (Imagine with Meta AI, Emu, Movie Gen, Video Seal, Facebook/Instagram AI info)
+ * - Google AI (Gemini, Nano Banana, Imagen, Veo, Gemini Omni, SynthID references)
+ * - OpenAI (ChatGPT, DALL-E, Sora), Adobe Firefly, Midjourney, ComfyUI, Runway, Kling, Luma
  * - C2PA / JUMBF Content Credentials (PNG caBX, JPEG APP11, WebP C2PA, MP4 uuid)
- * - Google AI / Gemini / Imagen / Veo / Omni provenance tags
- *   (e.g. "Made with Google AI", "trainedAlgorithmicMedia", "Google LLC", "SynthID")
- * - OpenAI / Sora / Midjourney / Adobe Firefly / Stable Diffusion / ComfyUI metadata
- * - PNG tEXt / iTXt / zTXt (with real deflate decompression), eXIf
- * - JPEG APP1 (EXIF & XMP), APP11 (JUMBF/C2PA), APP13 (IPTC), COM
- * - WebP RIFF chunks (EXIF, XMP, C2PA, ICCP)
- * - MP4 / MOV ISO BMFF atoms (ftyp, moov, udta, meta, uuid, ilst, encoder strings)
+ * - IPTC DigitalSourceType (trainedAlgorithmicMedia / compositeWithTrainedAlgorithmicMedia)
  */
 
 export interface ContainerChunkInfo {
@@ -43,6 +40,8 @@ export interface ParsedFileMetadata {
   hasC2pa: boolean;
   c2paDetails: string[];
   hasGoogleAiCredit: boolean;
+  hasMetaAiCredit: boolean;
+  detectedEcosystem: string | null;
   digitalSourceType: string | null;
   aiSignatures: AiSignatureMatch[];
   entries: MetadataEntry[];
@@ -58,14 +57,26 @@ const AI_PATTERNS: Array<{
 }> = [
   {
     regex: /trainedAlgorithmicMedia/i,
-    provider: 'IPTC AI Standard (Google / C2PA)',
+    provider: 'IPTC AI Standard (Meta / Google / C2PA)',
     label: 'IPTC DigitalSourceType: trainedAlgorithmicMedia',
     confidence: 'verified',
   },
   {
     regex: /compositeWithTrainedAlgorithmicMedia/i,
-    provider: 'IPTC AI Standard (Composite)',
+    provider: 'IPTC AI Standard (Composite AI)',
     label: 'IPTC DigitalSourceType: compositeWithTrainedAlgorithmicMedia',
+    confidence: 'verified',
+  },
+  {
+    regex: /Imagined with AI|Imagine with Meta|Made with Meta AI|Meta\s*AI/i,
+    provider: 'Meta AI (Imagine / Emu / Movie Gen)',
+    label: 'Thẻ nguồn gốc Meta AI ("Made with Meta AI" / "Imagined with AI")',
+    confidence: 'verified',
+  },
+  {
+    regex: /Meta Platforms|Video\s*Seal|Stable\s*Signature|Meta\s*Emu|Movie\s*Gen/i,
+    provider: 'Meta AI (Platforms / Video Seal / Emu)',
+    label: 'Định danh hệ sinh thái Meta AI / Video Seal',
     confidence: 'verified',
   },
   {
@@ -156,7 +167,7 @@ async function inflateZlib(compressed: Uint8Array): Promise<string | null> {
   }
 }
 
-function extractPrintableRuns(bytes: Uint8Array, minLen = 6, maxTotalChars = 16000): string[] {
+function extractPrintableRuns(bytes: Uint8Array, minLen = 5, maxTotalChars = 18000): string[] {
   const runs: string[] = [];
   let cur = '';
   let total = 0;
@@ -177,6 +188,9 @@ function extractPrintableRuns(bytes: Uint8Array, minLen = 6, maxTotalChars = 160
   return runs;
 }
 
+const SUSPICIOUS_VALUE_RX =
+  /trainedAlgorithmicMedia|Google AI|Meta AI|Meta Platforms|Imagined with AI|Gemini|Imagen|Veo|OpenAI|Midjourney|Firefly|SynthID|Video Seal|c2pa|Sora/i;
+
 function extractXmpFields(xml: string, entries: MetadataEntry[]) {
   const tagPairs: Array<[string, RegExp, MetadataEntry['category']]> = [
     ['DigitalSourceType (IPTC)', /DigitalSourceType[^>]*>([^<]+)</i, 'ai'],
@@ -186,14 +200,15 @@ function extractXmpFields(xml: string, entries: MetadataEntry[]) {
     ['CreatorTool', /xmp:CreatorTool[^>]*>([^<]+)</i, 'xmp'],
     ['CreatorTool (Attr)', /xmp:CreatorTool="([^"]+)"/i, 'xmp'],
     ['Software / Agent', /stEvt:softwareAgent="([^"]+)"/i, 'xmp'],
+    ['Producer / Publisher', /dc:publisher[\s\S]*?<rdf:li[^>]*>([^<]+)<\/rdf:li>/i, 'xmp'],
     ['Description', /dc:description[\s\S]*?<rdf:li[^>]*>([^<]+)<\/rdf:li>/i, 'xmp'],
     ['Creator', /dc:creator[\s\S]*?<rdf:li[^>]*>([^<]+)<\/rdf:li>/i, 'xmp'],
     ['CreateDate', /xmp:CreateDate[^>]*>([^<]+)</i, 'xmp'],
     ['ModifyDate', /xmp:ModifyDate[^>]*>([^<]+)</i, 'xmp'],
-    ['C2PA Manifest', /dcterms:provenance[^>]*>([^<]+)</i, 'c2pa'],
+    ['C2PA Provenance', /dcterms:provenance[^>]*>([^<]+)</i, 'c2pa'],
   ];
 
-  const seen = new Set<string>();
+  const seen = new Set<string>(entries.map((e) => `${e.key}:${e.value}`));
   for (const [key, rx, cat] of tagPairs) {
     const m = xml.match(rx);
     if (m && m[1]) {
@@ -201,18 +216,13 @@ function extractXmpFields(xml: string, entries: MetadataEntry[]) {
       const dedup = `${key}:${val}`;
       if (val && !seen.has(dedup)) {
         seen.add(dedup);
-        const suspicious =
-          /trainedAlgorithmicMedia|Google AI|Gemini|Imagen|Veo|OpenAI|Midjourney|Firefly|SynthID|c2pa/i.test(
-            val
-          );
-        entries.push({ category: cat, key, value: val, suspicious });
+        entries.push({ category: cat, key, value: val, suspicious: SUSPICIOUS_VALUE_RX.test(val) });
       }
     }
   }
 }
 
 function parseBasicExif(bytes: Uint8Array, entries: MetadataEntry[]) {
-  // Check "Exif\0\0" header
   let base = 0;
   if (
     bytes.length > 6 &&
@@ -225,8 +235,8 @@ function parseBasicExif(bytes: Uint8Array, entries: MetadataEntry[]) {
   }
   if (bytes.length < base + 8) return;
 
-  const littleEndian = bytes[base] === 0x49 && bytes[base + 1] === 0x49; // "II"
-  const bigEndian = bytes[base] === 0x4d && bytes[base + 1] === 0x4d; // "MM"
+  const littleEndian = bytes[base] === 0x49 && bytes[base + 1] === 0x49;
+  const bigEndian = bytes[base] === 0x4d && bytes[base + 1] === 0x4d;
   if (!littleEndian && !bigEndian) return;
 
   const dv = new DataView(bytes.buffer, bytes.byteOffset + base, bytes.byteLength - base);
@@ -255,13 +265,7 @@ function parseBasicExif(bytes: Uint8Array, entries: MetadataEntry[]) {
       const num = dv.getUint32(pos + 4, le);
       if (type !== 2 || !tagNames[tag] || num === 0 || num > 4096) continue;
 
-      let strStart: number;
-      if (num <= 4) {
-        strStart = base + pos + 8;
-      } else {
-        const valOff = dv.getUint32(pos + 8, le);
-        strStart = base + valOff;
-      }
+      const strStart = num <= 4 ? base + pos + 8 : base + dv.getUint32(pos + 8, le);
       if (strStart + num <= bytes.length) {
         const val = decodeUtf8Safe(bytes.subarray(strStart, strStart + num))
           .replace(/\0+$/g, '')
@@ -271,13 +275,13 @@ function parseBasicExif(bytes: Uint8Array, entries: MetadataEntry[]) {
             category: 'exif',
             key: `EXIF:${tagNames[tag]}`,
             value: val,
-            suspicious: /Google|Gemini|Imagen|AI|OpenAI|Firefly|Midjourney|SynthID/i.test(val),
+            suspicious: SUSPICIOUS_VALUE_RX.test(val) || /Meta|Facebook|Instagram/i.test(val),
           });
         }
       }
     }
   } catch {
-    // Malformed EXIF safely ignored
+    // Ignore malformed EXIF
   }
 }
 
@@ -286,12 +290,17 @@ function scanStringForSignatures(
   sourceLabel: string,
   signatures: AiSignatureMatch[],
   c2paDetails: string[]
-): { foundGoogle: boolean; digitalSource: string | null; foundC2pa: boolean } {
+): { foundGoogle: boolean; foundMeta: boolean; digitalSource: string | null; foundC2pa: boolean } {
   let foundGoogle = false;
+  let foundMeta = false;
   let digitalSource: string | null = null;
   let foundC2pa = false;
 
-  if (/Made with Google AI/i.test(text)) foundGoogle = true;
+  if (/Made with Google AI|Google\s*(Gemini|Imagen|Veo)/i.test(text)) foundGoogle = true;
+  if (/Made with Meta AI|Imagined with AI|Imagine with Meta|Meta\s*AI|Meta Platforms|Video\s*Seal|Meta\s*Emu|Movie\s*Gen/i.test(text)) {
+    foundMeta = true;
+  }
+
   const dstMatch = text.match(
     /(http:\/\/cv\.iptc\.org\/newscodes\/digitalsourcetype\/[a-zA-Z0-9_-]+|trainedAlgorithmicMedia|compositeWithTrainedAlgorithmicMedia)/i
   );
@@ -327,7 +336,7 @@ function scanStringForSignatures(
     }
   }
 
-  return { foundGoogle, digitalSource, foundC2pa };
+  return { foundGoogle, foundMeta, digitalSource, foundC2pa };
 }
 
 export async function parseFileMetadata(file: File): Promise<ParsedFileMetadata> {
@@ -343,6 +352,7 @@ export async function parseFileMetadata(file: File): Promise<ParsedFileMetadata>
 
   let hasC2pa = false;
   let hasGoogleAiCredit = false;
+  let hasMetaAiCredit = false;
   let digitalSourceType: string | null = null;
   let format: ParsedFileMetadata['format'] = 'UNKNOWN';
 
@@ -350,6 +360,7 @@ export async function parseFileMetadata(file: File): Promise<ParsedFileMetadata>
     const res = scanStringForSignatures(text, label, aiSignatures, c2paDetails);
     if (res.foundC2pa) hasC2pa = true;
     if (res.foundGoogle) hasGoogleAiCredit = true;
+    if (res.foundMeta) hasMetaAiCredit = true;
     if (res.digitalSource && !digitalSourceType) digitalSourceType = res.digitalSource;
   };
 
@@ -402,11 +413,13 @@ export async function parseFileMetadata(file: File): Promise<ParsedFileMetadata>
         const key = nul > 0 ? decodeUtf8Safe(chunkBytes.subarray(0, nul)) : 'tEXt';
         const val = nul > 0 ? decodeUtf8Safe(chunkBytes.subarray(nul + 1)) : decodeUtf8Safe(chunkBytes);
         note = key;
+        const isSusp = SUSPICIOUS_VALUE_RX.test(key + val);
+        if (isSusp) highlight = 'ai';
         entries.push({
-          category: /prompt|parameters|workflow|ai|google|credit|software/i.test(key + val) ? 'ai' : 'xmp',
+          category: isSusp ? 'ai' : 'xmp',
           key: `PNG tEXt:${key}`,
           value: val.slice(0, 260),
-          suspicious: /Google|Gemini|Imagen|AI|ComfyUI|Diffusion|Midjourney|OpenAI|SynthID/i.test(key + val),
+          suspicious: isSusp,
         });
         rawTextBlocks.push({ label: `PNG tEXt (${key})`, content: val.slice(0, 6000) });
         applyScan(`${key}: ${val}`, `PNG tEXt (${key})`);
@@ -417,7 +430,7 @@ export async function parseFileMetadata(file: File): Promise<ParsedFileMetadata>
         const key = nul > 0 ? decodeUtf8Safe(chunkBytes.subarray(0, nul)) : 'iTXt';
         let pos = nul + 1;
         const compFlag = chunkBytes[pos] ?? 0;
-        pos += 2; // compFlag + compMethod
+        pos += 2;
         const langEnd = chunkBytes.indexOf(0, pos);
         pos = langEnd >= 0 ? langEnd + 1 : pos;
         const transEnd = chunkBytes.indexOf(0, pos);
@@ -432,12 +445,12 @@ export async function parseFileMetadata(file: File): Promise<ParsedFileMetadata>
             category: 'xmp',
             key: `PNG iTXt:${key}`,
             value: val.slice(0, 260),
-            suspicious: /Google|Gemini|Imagen|trainedAlgorithmicMedia|SynthID/i.test(val),
+            suspicious: SUSPICIOUS_VALUE_RX.test(val),
           });
         }
         rawTextBlocks.push({ label: `PNG iTXt (${key})`, content: val.slice(0, 8000) });
         applyScan(`${key} ${val}`, `PNG iTXt (${key})`);
-        if (/Google|trainedAlgorithmicMedia|c2pa/i.test(val)) highlight = 'ai';
+        if (SUSPICIOUS_VALUE_RX.test(val)) highlight = 'ai';
       } else if (type === 'zTXt') {
         highlight = 'meta';
         const nul = chunkBytes.indexOf(0);
@@ -450,7 +463,7 @@ export async function parseFileMetadata(file: File): Promise<ParsedFileMetadata>
           category: 'xmp',
           key: `PNG zTXt:${key}`,
           value: val.slice(0, 260),
-          suspicious: /Google|Gemini|Imagen|AI|trainedAlgorithmicMedia/i.test(val),
+          suspicious: SUSPICIOUS_VALUE_RX.test(val),
         });
         rawTextBlocks.push({ label: `PNG zTXt (${key})`, content: val.slice(0, 6000) });
         applyScan(`${key} ${val}`, `PNG zTXt (${key})`);
@@ -462,7 +475,6 @@ export async function parseFileMetadata(file: File): Promise<ParsedFileMetadata>
         if (runs) applyScan(runs, 'PNG eXIf');
       }
 
-      // Avoid listing hundreds of IDAT chunks individually
       if (type !== 'IDAT' || chunks.filter((c) => c.type === 'IDAT').length < 3) {
         chunks.push({ type, offset, size: len, note, highlight });
       }
@@ -532,10 +544,9 @@ export async function parseFileMetadata(file: File): Promise<ParsedFileMetadata>
           extractXmpFields(xml, entries);
           rawTextBlocks.push({ label: 'JPEG XMP XML', content: xml.slice(0, 8000) });
           applyScan(xml, 'JPEG APP1 (XMP)');
-          if (/trainedAlgorithmicMedia|Google AI|c2pa/i.test(xml)) highlight = 'ai';
+          if (SUSPICIOUS_VALUE_RX.test(xml)) highlight = 'ai';
         }
       } else if (marker === 0xeb) {
-        // APP11: JUMBF / C2PA Content Credentials
         const head = readAscii(segBytes, 0, 16);
         if (head.includes('JP') || readAscii(segBytes, 0, 48).includes('jumb')) {
           hasC2pa = true;
@@ -557,6 +568,7 @@ export async function parseFileMetadata(file: File): Promise<ParsedFileMetadata>
         const runs = extractPrintableRuns(segBytes, 5, 4000).join('\n');
         if (runs) {
           applyScan(runs, 'JPEG APP13 (IPTC)');
+          if (SUSPICIOUS_VALUE_RX.test(runs)) highlight = 'ai';
           rawTextBlocks.push({ label: 'JPEG IPTC / APP13', content: runs.slice(0, 4000) });
         }
       } else if (marker === 0xfe) {
@@ -564,7 +576,12 @@ export async function parseFileMetadata(file: File): Promise<ParsedFileMetadata>
         const txt = decodeUtf8Safe(segBytes).trim();
         note = 'Comment';
         if (txt) {
-          entries.push({ category: 'xmp', key: 'JPEG Comment', value: txt.slice(0, 260) });
+          entries.push({
+            category: 'xmp',
+            key: 'JPEG Comment',
+            value: txt.slice(0, 260),
+            suspicious: SUSPICIOUS_VALUE_RX.test(txt),
+          });
           applyScan(txt, 'JPEG Comment');
         }
       }
@@ -610,7 +627,7 @@ export async function parseFileMetadata(file: File): Promise<ParsedFileMetadata>
         extractXmpFields(xml, entries);
         rawTextBlocks.push({ label: 'WebP XMP', content: xml.slice(0, 8000) });
         applyScan(xml, 'WebP XMP');
-        if (/trainedAlgorithmicMedia|Google AI/i.test(xml)) highlight = 'ai';
+        if (SUSPICIOUS_VALUE_RX.test(xml)) highlight = 'ai';
       } else if (fourcc === 'EXIF') {
         highlight = 'meta';
         note = 'EXIF Metadata';
@@ -642,15 +659,29 @@ export async function parseFileMetadata(file: File): Promise<ParsedFileMetadata>
   ) {
     format = 'MP4/MOV';
     const containerAtoms = new Set(['moov', 'trak', 'mdia', 'udta', 'meta', 'ilst']);
+    const metaLeafAtoms = new Set([
+      'udta',
+      'meta',
+      'ilst',
+      'keys',
+      'XMP_',
+      '©too',
+      '©swr',
+      '©cmt',
+      '©nam',
+      '©ART',
+      '©day',
+      'desc',
+      'hdlr',
+    ]);
 
     const walkBoxes = (start: number, end: number, depth: number) => {
       let off = start;
-      while (off + 8 <= end && chunks.length < 60) {
+      while (off + 8 <= end && chunks.length < 70) {
         let size = dv.getUint32(off, false);
         const type = readAscii(bytes, off + 4, 4);
         let headerSize = 8;
         if (size === 1 && off + 16 <= end) {
-          // 64-bit extended size (read low 32 bits safely for browser buffers)
           size = dv.getUint32(off + 12, false);
           headerSize = 16;
         } else if (size === 0) {
@@ -669,10 +700,10 @@ export async function parseFileMetadata(file: File): Promise<ParsedFileMetadata>
           note = brand;
           entries.push({ category: 'container', key: 'MP4 Brand (ftyp)', value: brand });
         } else if (type === 'uuid') {
-          // Check C2PA UUID: d8fec3d6-1b0e-483c-9297-5828877ec481
           const uuidHex = Array.from(bytes.subarray(payloadStart, payloadStart + 16))
             .map((b) => b.toString(16).padStart(2, '0'))
             .join('');
+          // C2PA UUID OR Adobe XMP UUID (be7acfcb-97a9-42e8-9c71-999491e3afac)
           if (uuidHex === 'd8fec3d61b0e483c92975828877ec481') {
             hasC2pa = true;
             highlight = 'c2pa';
@@ -688,6 +719,16 @@ export async function parseFileMetadata(file: File): Promise<ParsedFileMetadata>
               applyScan(runs, 'MP4 C2PA UUID');
               extractXmpFields(runs, entries);
             }
+          } else if (uuidHex === 'be7acfcb97a942e89c71999491e3afac') {
+            highlight = 'meta';
+            note = 'MP4 XMP UUID';
+            const xml = decodeUtf8Safe(
+              bytes.subarray(payloadStart + 16, Math.min(payloadEnd, payloadStart + 65536))
+            );
+            rawTextBlocks.push({ label: 'MP4 XMP UUID', content: xml.slice(0, 8000) });
+            applyScan(xml, 'MP4 XMP UUID');
+            extractXmpFields(xml, entries);
+            if (SUSPICIOUS_VALUE_RX.test(xml)) highlight = 'ai';
           } else {
             highlight = 'meta';
             note = `UUID ${uuidHex.slice(0, 12)}...`;
@@ -699,16 +740,33 @@ export async function parseFileMetadata(file: File): Promise<ParsedFileMetadata>
             if (runs) {
               applyScan(runs, 'MP4 UUID Atom');
               extractXmpFields(runs, entries);
+              if (SUSPICIOUS_VALUE_RX.test(runs)) highlight = 'ai';
             }
           }
-        } else if (type === 'udta' || type === 'meta' || type === 'XMP_' || type === '©too' || type === '©swr') {
+        } else if (metaLeafAtoms.has(type)) {
           highlight = 'meta';
           const sampleLen = Math.min(payloadEnd - payloadStart, 48000);
-          const runs = extractPrintableRuns(bytes.subarray(payloadStart, payloadStart + sampleLen), 5, 8000).join('\n');
+          const runs = extractPrintableRuns(
+            bytes.subarray(payloadStart, payloadStart + sampleLen),
+            4,
+            8000
+          ).join('\n');
           if (runs) {
             applyScan(runs, `MP4 ${type} Atom`);
             extractXmpFields(runs, entries);
-            if (runs.length > 10 && rawTextBlocks.length < 5) {
+            if (SUSPICIOUS_VALUE_RX.test(runs)) highlight = 'ai';
+            if (
+              (type === '©too' || type === '©swr' || type === '©cmt' || type === 'desc') &&
+              runs.trim()
+            ) {
+              entries.push({
+                category: SUSPICIOUS_VALUE_RX.test(runs) ? 'ai' : 'container',
+                key: `MP4 Atom (${type})`,
+                value: runs.replace(/\s+/g, ' ').slice(0, 220),
+                suspicious: SUSPICIOUS_VALUE_RX.test(runs),
+              });
+            }
+            if (runs.length > 10 && rawTextBlocks.length < 6) {
               rawTextBlocks.push({ label: `MP4 Atom (${type})`, content: runs.slice(0, 5000) });
             }
           }
@@ -736,20 +794,24 @@ export async function parseFileMetadata(file: File): Promise<ParsedFileMetadata>
     walkBoxes(0, bytes.length, 0);
   }
 
-  // Fallback lightweight string scan on first/last 64KB if nothing caught C2PA or Google AI credit
-  const headScan = extractPrintableRuns(bytes.subarray(0, Math.min(bytes.length, 65536)), 8, 8000).join('\n');
+  // Fallback lightweight string scan on first/last 64KB
+  const headScan = extractPrintableRuns(bytes.subarray(0, Math.min(bytes.length, 65536)), 7, 8000).join('\n');
   if (headScan) applyScan(headScan, 'File Header Scan');
   if (bytes.length > 65536) {
     const tailScan = extractPrintableRuns(
       bytes.subarray(Math.max(0, bytes.length - 65536)),
-      8,
+      7,
       8000
     ).join('\n');
     if (tailScan) applyScan(tailScan, 'File Trailer Scan');
   }
 
-  // Deduplicate c2paDetails
   const uniqueC2pa = [...new Set(c2paDetails)];
+
+  let detectedEcosystem: string | null = null;
+  if (hasMetaAiCredit) detectedEcosystem = 'Meta AI (Imagine / Emu / Movie Gen)';
+  else if (hasGoogleAiCredit) detectedEcosystem = 'Google AI (Gemini / Imagen / Veo)';
+  else if (aiSignatures.length > 0) detectedEcosystem = aiSignatures[0].provider;
 
   return {
     format,
@@ -759,6 +821,8 @@ export async function parseFileMetadata(file: File): Promise<ParsedFileMetadata>
     hasC2pa,
     c2paDetails: uniqueC2pa,
     hasGoogleAiCredit,
+    hasMetaAiCredit,
+    detectedEcosystem,
     digitalSourceType,
     aiSignatures,
     entries,
