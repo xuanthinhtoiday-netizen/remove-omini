@@ -3,9 +3,9 @@ import {
   BlobSource,
   BufferTarget,
   CanvasSource,
+  Conversion,
   EncodedAudioPacketSource,
   EncodedPacketSink,
-  EncodedVideoPacketSource,
   Input,
   Mp4OutputFormat,
   Output,
@@ -392,126 +392,56 @@ export async function exportCleanedVideoMp4(
 
 
 /**
- * Lossless MP4 Metadata Stripper (Zero re-encoding!) using MediaBunny packet remuxing.
- * Copies raw compressed video & audio packets into a brand-new clean MP4 container,
- * completely removing C2PA UUID manifests, XMP_ boxes, IPTC tags, udta, meta, and
- * Meta AI / Google AI / OpenAI container metadata while keeping 100% original video & audio quality!
+ * Lossless MP4 Metadata Stripper using MediaBunny Conversion stream-copy (`copy: {}`, `tags: {}`).
+ *
+ * Preserves 100% exact B-frame presentation/decode timestamps (PTS/DTS/ctts), variable frame rate,
+ * rotation, original video bitstream, and original audio track with ZERO stuttering — while
+ * writing a completely clean MP4 container stripped of C2PA UUIDs, XMP, IPTC, udta, and meta boxes!
  */
 export async function stripVideoMetadataMp4(
   file: File,
   onProgress?: (pct: number, status: string) => void
 ): Promise<{ cleanFile: File; url: string; savedBytes: number; hasAudio: boolean }> {
-  onProgress?.(5, 'Đang đọc luồng video & âm thanh gốc...');
+  onProgress?.(5, 'Đang đọc luồng video & âm thanh gốc (giữ nguyên B-frame PTS/DTS)...');
+
   const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
-
-  const videoTrack = await input.getPrimaryVideoTrack();
-  if (!videoTrack) {
-    input.dispose?.();
-    throw new Error('Không tìm thấy luồng video hợp lệ để làm sạch metadata.');
-  }
-
-  const videoCodec = await videoTrack.getCodec();
-  const videoDecoderConfig = await videoTrack.getDecoderConfig().catch(() => null);
-  if (!videoCodec) {
-    input.dispose?.();
-    throw new Error('Không xác định được codec video của file này.');
-  }
-
   const target = new BufferTarget();
-  const output = new Output({ format: new Mp4OutputFormat(), target });
+  const output = new Output({
+    format: new Mp4OutputFormat({ fastStart: 'in-memory' }),
+    target,
+  });
 
-  const videoSource = new EncodedVideoPacketSource(videoCodec);
-  output.addVideoTrack(videoSource);
-
-  let audioSource: EncodedAudioPacketSource | null = null;
-  let audioTrack: Awaited<ReturnType<typeof input.getPrimaryAudioTrack>> = null;
-  let audioDecoderConfig: AudioDecoderConfig | null = null;
   let hasAudio = false;
-
   try {
-    audioTrack = await input.getPrimaryAudioTrack();
-    if (audioTrack) {
-      const audioCodec = await audioTrack.getCodec();
-      audioDecoderConfig = await audioTrack.getDecoderConfig().catch(() => null);
-      if (audioCodec && audioDecoderConfig) {
-        audioSource = new EncodedAudioPacketSource(audioCodec);
-        output.addAudioTrack(audioSource);
-        hasAudio = true;
-      }
-    }
+    const audioTrack = await input.getPrimaryAudioTrack();
+    hasAudio = Boolean(audioTrack);
   } catch {
-    audioSource = null;
     hasAudio = false;
   }
 
-  await output.start();
-  onProgress?.(20, 'Đang sao chép nguyên bản gói Video (không nén lại)...');
+  try {
+    const conversion = await Conversion.init({
+      input,
+      output,
+      tracks: 'primary',
+      copy: {},
+      tags: {},
+      showWarnings: false,
+    });
 
-  const duration = await input.computeDuration().catch(() => 0);
-
-  // Copy raw encoded video packets without re-encoding
-  const vSink = new EncodedPacketSink(videoTrack);
-  let isFirstVideo = true;
-  let firstTs: number | null = null;
-  let lastVideoTs = -1;
-
-  for await (const packet of vSink.packets()) {
-    if (firstTs === null) firstTs = packet.timestamp;
-    let ts = packet.timestamp - firstTs;
-    if (ts < 0) ts = 0;
-    if (ts <= lastVideoTs) ts = lastVideoTs + 1e-6;
-    lastVideoTs = ts;
-
-    let outPacket = packet;
-    if (ts !== packet.timestamp && typeof packet.clone === 'function') {
-      outPacket = packet.clone({ timestamp: ts });
+    if (!conversion.isValid) {
+      throw new Error('Không thể bóc tách sạch metadata cho định dạng video này.');
     }
 
-    await videoSource.add(
-      outPacket,
-      isFirstVideo && videoDecoderConfig ? { decoderConfig: videoDecoderConfig } : undefined
-    );
-    isFirstVideo = false;
+    conversion.onProgress = (progress) => {
+      const pct = Math.min(98, Math.max(10, Math.round(progress * 98)));
+      onProgress?.(pct, 'Đang sao chép nguyên bản bitstream Video & Audio (không nén lại)...');
+    };
 
-    if (duration > 0) {
-      onProgress?.(20 + Math.min(55, Math.round((ts / duration) * 55)), 'Đang đóng gói sạch luồng Video...');
-    }
+    await conversion.execute();
+  } finally {
+    input.dispose?.();
   }
-  videoSource.close();
-
-  // Copy raw encoded audio packets
-  if (audioSource && audioTrack) {
-    onProgress?.(78, 'Đang sao chép nguyên bản luồng Âm thanh...');
-    try {
-      const offset = firstTs ?? 0;
-      const aSink = new EncodedPacketSink(audioTrack);
-      let isFirstAudio = true;
-      let lastAudioTs = -1;
-      for await (const packet of aSink.packets()) {
-        let newTs = packet.timestamp - offset;
-        if (newTs < 0) continue;
-        if (newTs <= lastAudioTs) newTs = lastAudioTs + 1e-6;
-        lastAudioTs = newTs;
-        let outPacket = packet;
-        if (newTs !== packet.timestamp && typeof packet.clone === 'function') {
-          outPacket = packet.clone({ timestamp: newTs });
-        }
-        await audioSource.add(
-          outPacket,
-          isFirstAudio && audioDecoderConfig ? { decoderConfig: audioDecoderConfig } : undefined
-        );
-        isFirstAudio = false;
-      }
-    } catch (e) {
-      console.warn('Audio passthrough warning during metadata strip:', e);
-    } finally {
-      audioSource.close();
-    }
-  }
-
-  onProgress?.(94, 'Đang hoàn tất file MP4 sạch Metadata...');
-  await output.finalize();
-  input.dispose?.();
 
   if (!target.buffer) {
     throw new Error('Không thể xuất file MP4 sạch.');
