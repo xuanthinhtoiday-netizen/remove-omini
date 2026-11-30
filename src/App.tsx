@@ -2,12 +2,14 @@ import { CheckCircle2 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { BrushStudio } from './components/BrushStudio';
 import { ImageTunerStudio } from './components/ImageTunerStudio';
+import { MetadataScannerStudio } from './components/MetadataScannerStudio';
 import { TopBar, type AppTab } from './components/TopBar';
 import { VideoStudio } from './components/VideoStudio';
 
 function getInitialTab(): AppTab {
   const hash = (window.location.hash || '').toLowerCase();
   if (hash === '#video' || hash === '#panel-video') return 'video';
+  if (hash === '#scanner' || hash === '#synthid' || hash === '#metadata') return 'scanner';
   if (hash === '#brush') return 'brush';
   return 'image';
 }
@@ -27,7 +29,6 @@ export function App() {
     toastTimerRef.current = window.setTimeout(() => setToast(null), 3400);
   }, []);
 
-  // Sync #video / #brush hash navigation
   useEffect(() => {
     const onHash = () => setActiveTab(getInitialTab());
     window.addEventListener('hashchange', onHash);
@@ -37,8 +38,19 @@ export function App() {
   const handleTabChange = useCallback((tab: AppTab) => {
     setActiveTab(tab);
     try {
-      const nextHash = tab === 'video' ? '#video' : tab === 'brush' ? '#brush' : '';
-      window.history.replaceState(null, '', window.location.pathname + window.location.search + nextHash);
+      const nextHash =
+        tab === 'video'
+          ? '#video'
+          : tab === 'scanner'
+          ? '#synthid'
+          : tab === 'brush'
+          ? '#brush'
+          : '';
+      window.history.replaceState(
+        null,
+        '',
+        window.location.pathname + window.location.search + nextHash
+      );
     } catch {
       // ignore
     }
@@ -67,8 +79,19 @@ export function App() {
 
   const clearExternalFiles = useCallback(() => setExternalFiles([]), []);
 
+  const handleSendImageToRemover = useCallback((file: File) => {
+    setExternalFiles([file]);
+    handleTabChange('image');
+  }, [handleTabChange]);
+
   const themeClass =
-    activeTab === 'video' ? 'theme-video' : activeTab === 'brush' ? 'theme-brush' : 'theme-gemini';
+    activeTab === 'video'
+      ? 'theme-video'
+      : activeTab === 'scanner'
+      ? 'theme-omni'
+      : activeTab === 'brush'
+      ? 'theme-brush'
+      : 'theme-gemini';
 
   return (
     <div className={`app-shell ${themeClass}`}>
@@ -112,6 +135,14 @@ export function App() {
         )}
 
         {activeTab === 'video' && <VideoStudio onNotify={notify} />}
+
+        {activeTab === 'scanner' && (
+          <MetadataScannerStudio
+            onNotify={notify}
+            onSendImageToRemover={handleSendImageToRemover}
+            onGoToVideoTab={() => handleTabChange('video')}
+          />
+        )}
 
         {activeTab === 'brush' && <BrushStudio onNotify={notify} />}
       </main>

@@ -10,6 +10,7 @@
 - **Live Tuner 60fps + 2 ô Zoom cận cảnh**: Xem trực tiếp **Gốc vs Đã xóa** theo từng pixel khi kéo thanh trượt (`Gain`, `Scale`, `Offset X`, `Offset Y`) hoặc kéo khung trực tiếp trên ảnh.
 - **Xử lý Video MP4 H.264 + Giữ 100% Âm Thanh Gốc (`#video`)**: Dùng **WebCodecs + MediaBunny** để giải mã, khử watermark từng khung hình và xuất MP4 H.264 với Audio Passthrough.
 - **Xóa hàng loạt & Xuất ZIP Lossless**: Hỗ trợ dán ảnh (`Ctrl+V`), kéo thả nhiều ảnh và tải về file `.zip`.
+- **Quét Metadata / SynthID & C2PA (`#synthid`)**: Phân tích nhị phân PNG/JPG/WebP/MP4/MOV để tìm chữ ký **C2PA Content Credentials**, thẻ **Made with Google AI**, **IPTC `trainedAlgorithmicMedia`**, nhận diện watermark góc Gemini/Omni, bản đồ nhiễu cao tần + mặt phẳng bit LSB và nút **Xóa sạch Metadata 1-click**.
 - **Tẩy Tự Do (Magic Brush)**: Tô trực tiếp lên logo/watermark bất kỳ để tái tạo vân nền tự nhiên.
 
 ## 💻 Cài đặt & Chạy cục bộ

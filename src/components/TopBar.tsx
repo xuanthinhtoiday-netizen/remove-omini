@@ -1,7 +1,7 @@
-import { Film, Image as ImageIcon, Paintbrush, Upload } from 'lucide-react';
+import { Film, Image as ImageIcon, Paintbrush, Radar, Upload } from 'lucide-react';
 import React from 'react';
 
-export type AppTab = 'image' | 'video' | 'brush';
+export type AppTab = 'image' | 'video' | 'scanner' | 'brush';
 
 interface TopBarProps {
   activeTab: AppTab;
@@ -16,23 +16,25 @@ export const TopBar: React.FC<TopBarProps> = ({
   onUploadClick,
   imageCount,
 }) => {
-  const tabs: Array<{ id: AppTab; label: string; sub: string; icon: React.ReactNode }> = [
+  const tabs: Array<{ id: AppTab; label: string; icon: React.ReactNode }> = [
     {
       id: 'image',
       label: 'Xóa Logo Ảnh',
-      sub: 'Gemini · Nano Banana',
       icon: <ImageIcon size={15} />,
     },
     {
       id: 'video',
       label: 'Xóa Logo Video',
-      sub: 'Omni · Flow · Veo 3',
       icon: <Film size={15} />,
+    },
+    {
+      id: 'scanner',
+      label: 'Quét Metadata / SynthID',
+      icon: <Radar size={15} />,
     },
     {
       id: 'brush',
       label: 'Tẩy Tự Do',
-      sub: 'Logo bất kỳ',
       icon: <Paintbrush size={15} />,
     },
   ];
@@ -51,9 +53,9 @@ export const TopBar: React.FC<TopBarProps> = ({
         <div>
           <div className="brand-title">
             AuraErase
-            <span className="brand-badge">PRO · EXACT ALPHA</span>
+            <span className="brand-badge">PRO · SYNTHID</span>
           </div>
-          <div className="brand-sub">Xóa Logo Gemini, Omni, Flow &amp; Veo 3 — 0% giảm chất lượng</div>
+          <div className="brand-sub">Xóa Logo Gemini / Omni &amp; Quét Metadata AI</div>
         </div>
       </div>
 
@@ -72,7 +74,7 @@ export const TopBar: React.FC<TopBarProps> = ({
       </nav>
 
       <div className="topbar-actions">
-        {activeTab !== 'video' && (
+        {activeTab === 'image' && (
           <button type="button" className="btn btn-ghost" onClick={onUploadClick}>
             <Upload size={15} />
             <span>{imageCount > 0 ? `Thêm ảnh (${imageCount})` : 'Tải ảnh lên'}</span>
