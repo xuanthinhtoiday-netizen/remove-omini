@@ -1,4 +1,92 @@
-import type { RectROI } from '../types';
+import type { BrushStroke, RectROI } from '../types';
+
+export interface RasterizedBrushMask {
+  roi: RectROI;
+  mask: Uint8Array;
+}
+
+/**
+ * Rasterizes freehand brush strokes into a tight ROI and binary mask (0 or 1).
+ * Shared between image preview, video frame preview, and full-video WebCodecs export
+ * so preview and exported frames are 100% pixel-identical.
+ */
+export function rasterizeBrushMask(
+  strokes: BrushStroke[],
+  width: number,
+  height: number
+): RasterizedBrushMask | null {
+  if (strokes.length === 0 || width <= 0 || height <= 0) return null;
+
+  let minX = width;
+  let minY = height;
+  let maxX = 0;
+  let maxY = 0;
+  let hasPoint = false;
+
+  for (const s of strokes) {
+    for (const p of s.points) {
+      hasPoint = true;
+      minX = Math.min(minX, Math.floor(p.x - s.radius - 4));
+      minY = Math.min(minY, Math.floor(p.y - s.radius - 4));
+      maxX = Math.max(maxX, Math.ceil(p.x + s.radius + 4));
+      maxY = Math.max(maxY, Math.ceil(p.y + s.radius + 4));
+    }
+  }
+
+  if (!hasPoint) return null;
+
+  minX = Math.max(0, minX);
+  minY = Math.max(0, minY);
+  maxX = Math.min(width, maxX);
+  maxY = Math.min(height, maxY);
+
+  const rw = Math.max(1, maxX - minX);
+  const rh = Math.max(1, maxY - minY);
+
+  const maskCanvas = document.createElement('canvas');
+  maskCanvas.width = rw;
+  maskCanvas.height = rh;
+  const mCtx = maskCanvas.getContext('2d')!;
+  mCtx.fillStyle = '#000';
+  mCtx.fillRect(0, 0, rw, rh);
+  mCtx.strokeStyle = '#fff';
+  mCtx.fillStyle = '#fff';
+  mCtx.lineCap = 'round';
+  mCtx.lineJoin = 'round';
+
+  for (const s of strokes) {
+    if (s.points.length === 1) {
+      mCtx.beginPath();
+      mCtx.arc(s.points[0].x - minX, s.points[0].y - minY, s.radius, 0, Math.PI * 2);
+      mCtx.fill();
+    } else if (s.points.length > 1) {
+      mCtx.lineWidth = s.radius * 2;
+      mCtx.beginPath();
+      mCtx.moveTo(s.points[0].x - minX, s.points[0].y - minY);
+      for (let i = 1; i < s.points.length; i++) {
+        mCtx.lineTo(s.points[i].x - minX, s.points[i].y - minY);
+      }
+      mCtx.stroke();
+    }
+  }
+
+  const mData = mCtx.getImageData(0, 0, rw, rh).data;
+  const mask = new Uint8Array(rw * rh);
+  let hasMasked = false;
+  for (let i = 0; i < rw * rh; i++) {
+    if (mData[i * 4] > 100) {
+      mask[i] = 1;
+      hasMasked = true;
+    }
+  }
+
+  if (!hasMasked) return null;
+
+  return {
+    roi: { x: minX, y: minY, width: rw, height: rh },
+    mask,
+  };
+}
 
 /**
  * High-quality multi-stage inpainting engine for removing logos, watermarks,

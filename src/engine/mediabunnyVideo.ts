@@ -21,13 +21,16 @@ import {
   resolveWatermarkBox,
   type TunerParams,
 } from './coreRemover';
+import { inpaintMaskRegion, rasterizeBrushMask } from './inpaintEngine';
 import { loadReferenceMasks } from './referenceMasks';
+import type { BrushStroke } from '../types';
 
 export interface VideoPreviewFrame {
   width: number;
   height: number;
   duration: number;
   imageData: ImageData;
+  timestamp?: number;
 }
 
 export interface VideoExportResult {
@@ -117,6 +120,7 @@ export function grabBestVideoPreviewFrame(file: File): Promise<VideoPreviewFrame
       const cx = c.getContext('2d', { willReadFrequently: true })!;
 
       let bestFrame: ImageData | null = null;
+      let bestTimestamp = timestamps[0] ?? 0;
       let highestVariance = -1;
 
       const seekAndCapture = (time: number): Promise<ImageData | null> =>
@@ -154,7 +158,7 @@ export function grabBestVideoPreviewFrame(file: File): Promise<VideoPreviewFrame
         if (isFrameMeaningful(frame)) {
           window.clearTimeout(globalTimeout);
           cleanup();
-          resolve({ width: w, height: h, duration, imageData: frame });
+          resolve({ width: w, height: h, duration, imageData: frame, timestamp: t });
           return;
         }
         const data = frame.data;
@@ -173,13 +177,14 @@ export function grabBestVideoPreviewFrame(file: File): Promise<VideoPreviewFrame
         if (variance > highestVariance) {
           highestVariance = variance;
           bestFrame = frame;
+          bestTimestamp = t;
         }
       }
 
       window.clearTimeout(globalTimeout);
       cleanup();
       if (bestFrame) {
-        resolve({ width: w, height: h, duration, imageData: bestFrame });
+        resolve({ width: w, height: h, duration, imageData: bestFrame, timestamp: bestTimestamp });
       } else {
         reject(new Error('Không thể trích xuất khung hình từ video này.'));
       }
@@ -324,6 +329,230 @@ export async function exportCleanedVideoMp4(
       if (duration > 0) {
         const pct = Math.min(96, Math.round((timestamp / duration) * 96));
         onProgress(pct, frameCount, 'Đang khử watermark & mã hóa H.264 MP4...');
+      }
+    }
+  } catch (err) {
+    videoSource.close();
+    audioSource?.close();
+    input.dispose?.();
+    URL.revokeObjectURL(originalUrl);
+    throw err;
+  }
+
+  videoSource.close();
+
+  if (audioSource && audioTrack) {
+    onProgress(97, frameCount, 'Đang ghép giữ nguyên âm thanh gốc...');
+    try {
+      const offset = firstTimestamp ?? 0;
+      const aSink = new EncodedPacketSink(audioTrack);
+      let isFirstAudio = true;
+      let lastAudioTs = -1;
+      for await (const packet of aSink.packets()) {
+        let newTs = packet.timestamp - offset;
+        if (newTs < 0) continue;
+        if (newTs <= lastAudioTs) newTs = lastAudioTs + 1e-6;
+        lastAudioTs = newTs;
+        let outPacket = packet;
+        if (newTs !== packet.timestamp && typeof packet.clone === 'function') {
+          outPacket = packet.clone({ timestamp: newTs });
+        }
+        await audioSource.add(
+          outPacket,
+          isFirstAudio && audioDecoderConfig ? { decoderConfig: audioDecoderConfig } : undefined
+        );
+        isFirstAudio = false;
+      }
+    } catch (e) {
+      console.warn('Audio passthrough skipped:', e);
+    } finally {
+      audioSource.close();
+    }
+  }
+
+  onProgress(99, frameCount, 'Đang đóng gói file MP4...');
+  await output.finalize();
+  input.dispose?.();
+
+  if (!target.buffer) {
+    URL.revokeObjectURL(originalUrl);
+    throw new Error('Không tạo được dữ liệu video đầu ra.');
+  }
+
+  const blob = new Blob([target.buffer], { type: 'video/mp4' });
+  onProgress(100, frameCount, 'Hoàn tất!');
+
+  return {
+    blob,
+    url: URL.createObjectURL(blob),
+    originalUrl,
+    width,
+    height,
+    ext: 'mp4',
+    mime: 'video/mp4',
+    hasAudio,
+    frameCount,
+  };
+}
+
+export interface VideoBrushExportOptions {
+  textureRefine: boolean;
+  featherRadius?: number;
+  /** Optional time range in seconds; when omitted, applies to the entire video */
+  timeRange?: { start: number; end: number };
+}
+
+/**
+ * High-speed local WebCodecs + MediaBunny MP4 freehand brush video eraser.
+ * Applies the user-painted brush mask via ROI-only inpainting to each frame
+ * (or within an optional time range) while preserving 100% original audio.
+ */
+export async function exportBrushCleanedVideoMp4(
+  file: File,
+  strokes: BrushStroke[],
+  options: VideoBrushExportOptions,
+  onProgress: (pct: number, framesProcessed: number, phase: string) => void,
+  abortSignal?: AbortSignal
+): Promise<VideoExportResult> {
+  if (!isWebCodecsVideoSupported()) {
+    throw new Error(
+      'Trình duyệt của bạn không hỗ trợ WebCodecs VideoEncoder. Vui lòng dùng Chrome hoặc Edge trên máy tính.'
+    );
+  }
+
+  if (typeof canEncodeVideo === 'function' && !(await canEncodeVideo('avc'))) {
+    throw new Error(
+      'Trình duyệt không hỗ trợ mã hóa H.264/AVC cục bộ. Hãy thử Chrome hoặc Edge desktop.'
+    );
+  }
+
+  const originalUrl = URL.createObjectURL(file);
+  const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
+
+  const videoTrack = await input.getPrimaryVideoTrack();
+  if (!videoTrack) {
+    input.dispose?.();
+    URL.revokeObjectURL(originalUrl);
+    throw new Error('Không tìm thấy luồng video hợp lệ trong file.');
+  }
+
+  const width = videoTrack.displayWidth ?? videoTrack.codedWidth;
+  const height = videoTrack.displayHeight ?? videoTrack.codedHeight;
+  const duration = await input.computeDuration().catch(() => 0);
+
+  const rasterized = rasterizeBrushMask(strokes, width, height);
+  if (!rasterized) {
+    input.dispose?.();
+    URL.revokeObjectURL(originalUrl);
+    throw new Error('Vui lòng tô ít nhất một vùng cần tẩy trên video.');
+  }
+
+  const { roi, mask } = rasterized;
+  const textureRefine = options.textureRefine;
+  const featherRadius = options.featherRadius ?? 2;
+  const pad = textureRefine ? 18 : 8;
+  const wx0 = Math.max(0, roi.x - pad);
+  const wy0 = Math.max(0, roi.y - pad);
+  const wx1 = Math.min(width, roi.x + roi.width + pad);
+  const wy1 = Math.min(height, roi.y + roi.height + pad);
+  const ww = Math.max(1, wx1 - wx0);
+  const wh = Math.max(1, wy1 - wy0);
+  const localRoi = {
+    x: roi.x - wx0,
+    y: roi.y - wy0,
+    width: roi.width,
+    height: roi.height,
+  };
+
+  let frameRate = 30;
+  try {
+    const stats = await videoTrack.computePacketStats(120);
+    if (stats?.averagePacketRate) frameRate = Math.round(stats.averagePacketRate);
+  } catch {
+    // Keep 30fps default
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
+
+  const target = new BufferTarget();
+  const output = new Output({ format: new Mp4OutputFormat(), target });
+  const videoSource = new CanvasSource(canvas, {
+    codec: 'avc',
+    bitrate: QUALITY_HIGH,
+    keyFrameInterval: 2,
+    sizeChangeBehavior: 'passThrough',
+  });
+  output.addVideoTrack(videoSource, { frameRate });
+
+  let audioSource: EncodedAudioPacketSource | null = null;
+  let audioTrack: Awaited<ReturnType<typeof input.getPrimaryAudioTrack>> = null;
+  let audioDecoderConfig: AudioDecoderConfig | null = null;
+  let hasAudio = false;
+
+  try {
+    audioTrack = await input.getPrimaryAudioTrack();
+    if (audioTrack) {
+      const audioCodec = await audioTrack.getCodec();
+      audioDecoderConfig = await audioTrack.getDecoderConfig().catch(() => null);
+      if (audioCodec && audioDecoderConfig) {
+        audioSource = new EncodedAudioPacketSource(audioCodec);
+        output.addAudioTrack(audioSource);
+        hasAudio = true;
+      }
+    }
+  } catch {
+    audioSource = null;
+    hasAudio = false;
+  }
+
+  await output.start();
+  onProgress(1, 0, 'Đang giải mã & tẩy vùng đã tô từng khung hình (WebCodecs)...');
+
+  const fallbackDur = frameRate > 0 ? 1 / frameRate : 1 / 30;
+  const sink = new VideoSampleSink(videoTrack);
+  let firstTimestamp: number | null = null;
+  let lastTimestamp = -1;
+  let frameCount = 0;
+
+  try {
+    for await (const sample of sink.samples()) {
+      if (abortSignal?.aborted) {
+        sample.close();
+        throw new Error('Đã hủy xuất video.');
+      }
+
+      if (firstTimestamp === null) firstTimestamp = sample.timestamp;
+      let timestamp = sample.timestamp - firstTimestamp;
+      if (!(timestamp >= 0)) timestamp = 0;
+      if (timestamp <= lastTimestamp) timestamp = lastTimestamp + fallbackDur;
+      const dur =
+        Number.isFinite(sample.duration) && sample.duration > 0 ? sample.duration : fallbackDur;
+      lastTimestamp = timestamp;
+
+      sample.draw(ctx, 0, 0, width, height);
+      sample.close();
+
+      const inRange =
+        !options.timeRange ||
+        (timestamp >= options.timeRange.start - 1e-3 && timestamp <= options.timeRange.end + 1e-3);
+
+      if (inRange) {
+        const px = ctx.getImageData(wx0, wy0, ww, wh);
+        inpaintMaskRegion(px, localRoi, mask, { textureRefine, featherRadius });
+        const bmp = await createImageBitmap(px);
+        ctx.drawImage(bmp, wx0, wy0);
+        bmp.close();
+      }
+
+      await videoSource.add(timestamp, dur);
+      frameCount++;
+
+      if (duration > 0) {
+        const pct = Math.min(96, Math.round((timestamp / duration) * 96));
+        onProgress(pct, frameCount, 'Đang tái tạo nền & mã hóa H.264 MP4...');
       }
     }
   } catch (err) {
