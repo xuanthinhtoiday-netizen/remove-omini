@@ -1,7 +1,7 @@
-import { Film, Image as ImageIcon, Paintbrush, Radar, Upload } from 'lucide-react';
+import { Film, Image as ImageIcon, Paintbrush, Radar, Upload, Wand2 } from 'lucide-react';
 import React from 'react';
 
-export type AppTab = 'image' | 'video' | 'scanner' | 'brush';
+export type AppTab = 'image' | 'video' | 'scanner' | 'brush' | 'enhance';
 
 interface TopBarProps {
   activeTab: AppTab;
@@ -36,6 +36,11 @@ export const TopBar: React.FC<TopBarProps> = ({
       id: 'brush',
       label: 'Tẩy Tự Do',
       icon: <Paintbrush size={15} />,
+    },
+    {
+      id: 'enhance',
+      label: 'Làm Nét Ảnh & Video',
+      icon: <Wand2 size={15} />,
     },
   ];
 

@@ -1,6 +1,7 @@
 import { CheckCircle2 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { BrushStudio } from './components/BrushStudio';
+import { EnhanceStudio } from './components/EnhanceStudio';
 import { ImageTunerStudio } from './components/ImageTunerStudio';
 import { MetadataScannerStudio } from './components/MetadataScannerStudio';
 import { TopBar, type AppTab } from './components/TopBar';
@@ -11,6 +12,7 @@ function getInitialTab(): AppTab {
   if (hash === '#video' || hash === '#panel-video') return 'video';
   if (hash === '#scanner' || hash === '#synthid' || hash === '#metadata') return 'scanner';
   if (hash === '#brush') return 'brush';
+  if (hash === '#enhance' || hash === '#upscale' || hash === '#waifu2x') return 'enhance';
   return 'image';
 }
 
@@ -45,6 +47,8 @@ export function App() {
           ? '#synthid'
           : tab === 'brush'
           ? '#brush'
+          : tab === 'enhance'
+          ? '#enhance'
           : '';
       window.history.replaceState(
         null,
@@ -91,6 +95,8 @@ export function App() {
       ? 'theme-omni'
       : activeTab === 'brush'
       ? 'theme-brush'
+      : activeTab === 'enhance'
+      ? 'theme-enhance'
       : 'theme-gemini';
 
   return (
@@ -145,6 +151,8 @@ export function App() {
         )}
 
         {activeTab === 'brush' && <BrushStudio onNotify={notify} />}
+
+        {activeTab === 'enhance' && <EnhanceStudio onNotify={notify} />}
       </main>
 
       {toast && (
