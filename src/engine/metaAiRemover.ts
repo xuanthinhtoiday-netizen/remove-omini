@@ -256,22 +256,40 @@ function scoreWordmarkAt(
   let nG = 0;
 
   const step = tw * th > 4500 ? 2 : 1;
+  const hpRad = Math.max(4, Math.round(th * 0.22));
 
   for (let y = 0; y < th; y += step) {
     const gy = roiY + y;
     const gRow = gy * imgW;
     const tRow = y * tw;
+    const yUp = Math.max(0, gy - hpRad) * imgW;
+    const yDn = Math.min(imgH - 1, gy + hpRad) * imgW;
     for (let x = 0; x < tw; x += step) {
       const gx = roiX + x;
       const idx = (gRow + gx) * 4;
       const lum = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
+
+      // High-pass white-lift: subtracts local background at +/-hpRad so dark-to-bright
+      // step edges (e.g. dark door next to bright beige dress) never drown out thin white text!
+      const xLt = Math.max(0, gx - hpRad);
+      const xRt = Math.min(imgW - 1, gx + hpRad);
+      const iL = (gRow + xLt) * 4;
+      const iR = (gRow + xRt) * 4;
+      const iU = (yUp + gx) * 4;
+      const iD = (yDn + gx) * 4;
+      const bgLum =
+        0.25 *
+        (0.299 * (data[iL] + data[iR] + data[iU] + data[iD]) +
+          0.587 * (data[iL + 1] + data[iR + 1] + data[iU + 1] + data[iD + 1]) +
+          0.114 * (data[iL + 2] + data[iR + 2] + data[iU + 2] + data[iD + 2]));
+      const hp = Math.max(0, lum - bgLum);
       const a = alpha[tRow + x];
 
-      sumL += lum;
+      sumL += hp;
       sumA += a;
-      sumL2 += lum * lum;
+      sumL2 += hp * hp;
       sumA2 += a * a;
-      sumLA += lum * a;
+      sumLA += hp * a;
       n++;
 
       if (x > 0 && x < tw - 1 && y > 0 && y < th - 1 && gx > 0 && gx < imgW - 1 && gy > 0 && gy < imgH - 1) {
@@ -480,12 +498,18 @@ export function buildMetaAiMask(
   ];
 
   let hitCount = 0;
+  const isHorizontalVideoLogo = rw > rh * 2.5;
+  const yMinBand = isHorizontalVideoLogo ? Math.floor(rh * 0.06) : 0;
+  const yMaxBand = isHorizontalVideoLogo ? Math.ceil(rh * 0.94) : rh;
+  const gapStart = isHorizontalVideoLogo ? rw * 0.245 : -1;
+  const gapEnd = isHorizontalVideoLogo ? rw * 0.28 : -1;
 
-  for (let y = 0; y < rh; y++) {
+  for (let y = yMinBand; y < yMaxBand; y++) {
     const gy = ry + y;
     const gRow = gy * imgW;
     const mRow = y * rw;
     for (let x = 0; x < rw; x++) {
+      if (isHorizontalVideoLogo && x > gapStart && x < gapEnd) continue;
       const gx = rx + x;
       const idx = (gRow + gx) * 4;
       const r = data[idx];
@@ -540,12 +564,13 @@ export function buildMetaAiMask(
       const bgLum = vals[Math.floor(cnt * 0.45)];
       const bgSat = sats[Math.floor(cnt * 0.65)];
 
-      // White alpha compositing always lifts luminance toward 255 and lowers saturation
+      // White alpha compositing always lifts luminance toward 255 and lowers saturation.
+      // Tighten saturation check so colorful bright LED strips/edges aren't falsely masked.
       const actualLift = lum - bgLum;
       const expectedLift = 0.52 * (255 - bgLum);
       const satDrop = bgSat - sat;
 
-      if (actualLift > Math.max(minLift, expectedLift * liftFactor) && (sat < 0.36 || satDrop > 0.04)) {
+      if (actualLift > Math.max(minLift, expectedLift * liftFactor) && (sat < 0.28 || satDrop > 0.08)) {
         rawMask[mRow + x] = 1;
         hitCount++;
       }

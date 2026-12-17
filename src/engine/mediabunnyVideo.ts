@@ -10,6 +10,7 @@ import {
   Mp4OutputFormat,
   Output,
   QUALITY_HIGH,
+  QUALITY_VERY_HIGH,
   VideoSampleSink,
   canEncodeVideo,
 } from 'mediabunny';
@@ -272,11 +273,13 @@ export async function exportCleanedVideoMp4(
   const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
 
   const target = new BufferTarget();
-  const output = new Output({ format: new Mp4OutputFormat(), target });
+  const output = new Output({ format: new Mp4OutputFormat({ fastStart: 'in-memory' }), target });
   const videoSource = new CanvasSource(canvas, {
     codec: 'avc',
-    bitrate: QUALITY_HIGH,
-    keyFrameInterval: 2,
+    bitrate: QUALITY_VERY_HIGH,
+    bitrateMode: 'variable',
+    latencyMode: 'quality',
+    keyFrameInterval: 1,
     sizeChangeBehavior: 'passThrough',
   });
   output.addVideoTrack(videoSource, { frameRate });
@@ -494,11 +497,13 @@ export async function exportBrushCleanedVideoMp4(
   const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
 
   const target = new BufferTarget();
-  const output = new Output({ format: new Mp4OutputFormat(), target });
+  const output = new Output({ format: new Mp4OutputFormat({ fastStart: 'in-memory' }), target });
   const videoSource = new CanvasSource(canvas, {
     codec: 'avc',
-    bitrate: QUALITY_HIGH,
-    keyFrameInterval: 2,
+    bitrate: QUALITY_VERY_HIGH,
+    bitrateMode: 'variable',
+    latencyMode: 'quality',
+    keyFrameInterval: 1,
     sizeChangeBehavior: 'passThrough',
   });
   output.addVideoTrack(videoSource, { frameRate });
@@ -896,13 +901,15 @@ export async function exportMetaAiCleanedVideoMp4(
   let frameRate = 30;
   try {
     const stats = await videoTrack.computePacketStats(120);
-    if (stats?.averagePacketRate) frameRate = Math.round(stats.averagePacketRate);
+    if (stats?.averagePacketRate && Number.isFinite(stats.averagePacketRate)) {
+      frameRate = stats.averagePacketRate;
+    }
   } catch {
     // Keep 30fps default
   }
 
   const pad = Math.max(settings.textureRefine ? 20 : 12, 14);
-  const tailHoldFrames = Math.max(8, Math.round(frameRate * 0.55));
+  const tailHoldFrames = Math.max(10, Math.round(frameRate * 0.65));
 
   interface TrackedSlot {
     key: MetaAiPresetKey;
@@ -923,8 +930,7 @@ export async function exportMetaAiCleanedVideoMp4(
           key === settings.presetKey
             ? clampRoi(settings.roi, width, height)
             : getMetaAiPresetRoi(key, width, height),
-        // Give initial preset & UR-25 a short fade-in head window so frame 0 fade-in is cleanly erased
-        tailFrames: key === settings.presetKey || key === 'ur-25' ? tailHoldFrames : 0,
+        tailFrames: key === 'ur-25' && key !== settings.presetKey ? tailHoldFrames : 0,
         locked: false,
       });
     }
@@ -932,10 +938,16 @@ export async function exportMetaAiCleanedVideoMp4(
     trackedSlots.push({
       key: settings.presetKey,
       roi: clampRoi(settings.roi, width, height),
-      tailFrames: Number.MAX_SAFE_INTEGER,
+      tailFrames: 0,
       locked: true,
     });
   }
+
+  // Sticky active slot: stays active until another slot clearly wins for 2 consecutive frames
+  // so busy/bright backgrounds (e.g. dress or hand passing behind "AI") NEVER cause pop-back flicker!
+  let activeSlot: TrackedSlot =
+    trackedSlots.find((s) => s.key === settings.presetKey) ?? trackedSlots[0];
+  let challenger: { slot: TrackedSlot; streak: number } | null = null;
 
   const cleanRoiInPlace = async (
     ctx: CanvasRenderingContext2D,
@@ -976,11 +988,13 @@ export async function exportMetaAiCleanedVideoMp4(
   const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
 
   const target = new BufferTarget();
-  const output = new Output({ format: new Mp4OutputFormat(), target });
+  const output = new Output({ format: new Mp4OutputFormat({ fastStart: 'in-memory' }), target });
   const videoSource = new CanvasSource(canvas, {
     codec: 'avc',
-    bitrate: QUALITY_HIGH,
-    keyFrameInterval: 2,
+    bitrate: QUALITY_VERY_HIGH,
+    bitrateMode: 'variable',
+    latencyMode: 'quality',
+    keyFrameInterval: 1,
     sizeChangeBehavior: 'passThrough',
   });
   output.addVideoTrack(videoSource, { frameRate });
@@ -1020,6 +1034,7 @@ export async function exportMetaAiCleanedVideoMp4(
   let firstTimestamp: number | null = null;
   let lastTimestamp = -1;
   let frameCount = 0;
+  let lastReportedPct = -1;
 
   try {
     for await (const sample of sink.samples()) {
@@ -1040,9 +1055,9 @@ export async function exportMetaAiCleanedVideoMp4(
       sample.close();
 
       if (settings.autoTrack) {
-        // Re-score candidate slots every frame using fast cropped wordmark NCC
-        let bestSlot: TrackedSlot | null = null;
-        let bestScore = 0;
+        let bestSlot: TrackedSlot = activeSlot;
+        let bestScore = -1;
+        let activeScore = 0;
         const detectPad = 14;
 
         for (const slot of trackedSlots) {
@@ -1060,38 +1075,49 @@ export async function exportMetaAiCleanedVideoMp4(
             height: slot.roi.height,
           };
           const { score, bestRoi } = scoreMetaAiSlot(patch, localRoi, slot.locked ? 4 : 8);
-          if (score >= 0.14) {
-            slot.tailFrames = tailHoldFrames;
-            if (!slot.locked && score >= 0.22) {
-              slot.roi = clampRoi(
-                { x: sx0 + bestRoi.x, y: sy0 + bestRoi.y, width: slot.roi.width, height: slot.roi.height },
-                width,
-                height
-              );
-              slot.locked = true;
-            }
-          } else if (slot.tailFrames > 0) {
-            slot.tailFrames--;
+          if (!slot.locked && score >= 0.2) {
+            slot.roi = clampRoi(
+              { x: sx0 + bestRoi.x, y: sy0 + bestRoi.y, width: slot.roi.width, height: slot.roi.height },
+              width,
+              height
+            );
+            slot.locked = true;
           }
+          if (slot === activeSlot) activeScore = score;
           if (score > bestScore) {
             bestScore = score;
             bestSlot = slot;
           }
         }
 
-        // If no slot currently active (e.g. bright background weakened NCC), gently hold best candidate if >= 0.10
-        const anyActive = trackedSlots.some((s) => s.tailFrames > 0);
-        if (!anyActive && bestSlot && bestScore >= 0.1) {
-          bestSlot.tailFrames = 4;
+        // Only switch active slot when a different slot clearly wins for 2 consecutive frames
+        if (bestSlot !== activeSlot && bestScore >= 0.16 && bestScore > activeScore + 0.04) {
+          if (challenger && challenger.slot === bestSlot) {
+            challenger.streak++;
+          } else {
+            challenger = { slot: bestSlot, streak: 1 };
+          }
+          if (challenger.streak >= 2) {
+            activeSlot.tailFrames = tailHoldFrames;
+            activeSlot = bestSlot;
+            activeSlot.tailFrames = 0;
+            challenger = null;
+          }
+        } else {
+          challenger = null;
         }
 
+        // Always erase the sticky active slot (plus any recently deactivated slot during fade-out tail)
         for (const slot of trackedSlots) {
-          if (slot.tailFrames > 0) {
+          if (slot === activeSlot) {
             await cleanRoiInPlace(ctx, slot.roi);
+          } else if (slot.tailFrames > 0) {
+            await cleanRoiInPlace(ctx, slot.roi);
+            slot.tailFrames--;
           }
         }
       } else {
-        await cleanRoiInPlace(ctx, trackedSlots[0].roi);
+        await cleanRoiInPlace(ctx, activeSlot.roi);
       }
 
       await videoSource.add(timestamp, dur);
@@ -1099,13 +1125,16 @@ export async function exportMetaAiCleanedVideoMp4(
 
       if (duration > 0) {
         const pct = Math.min(96, Math.round((timestamp / duration) * 96));
-        onProgress(
-          pct,
-          frameCount,
-          settings.autoTrack
-            ? 'Đang tự bám & xóa logo Meta AI · mã hóa H.264 MP4...'
-            : 'Đang xóa logo Meta AI & mã hóa H.264 MP4...'
-        );
+        if (pct !== lastReportedPct) {
+          lastReportedPct = pct;
+          onProgress(
+            pct,
+            frameCount,
+            settings.autoTrack
+              ? 'Đang tự bám & xóa logo Meta AI · mã hóa H.264 MP4...'
+              : 'Đang xóa logo Meta AI & mã hóa H.264 MP4...'
+          );
+        }
       }
     }
   } catch (err) {
