@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { BrushStudio } from './components/BrushStudio';
 import { EnhanceStudio } from './components/EnhanceStudio';
 import { ImageTunerStudio } from './components/ImageTunerStudio';
+import { MetaAIStudio } from './components/MetaAIStudio';
 import { MetadataScannerStudio } from './components/MetadataScannerStudio';
 import { TopBar, type AppTab } from './components/TopBar';
 import { VideoStudio } from './components/VideoStudio';
@@ -10,6 +11,7 @@ import { VideoStudio } from './components/VideoStudio';
 function getInitialTab(): AppTab {
   const hash = (window.location.hash || '').toLowerCase();
   if (hash === '#video' || hash === '#panel-video') return 'video';
+  if (hash === '#meta' || hash === '#meta-ai') return 'meta';
   if (hash === '#scanner' || hash === '#synthid' || hash === '#metadata') return 'scanner';
   if (hash === '#brush') return 'brush';
   if (hash === '#enhance' || hash === '#upscale' || hash === '#waifu2x') return 'enhance';
@@ -43,6 +45,8 @@ export function App() {
       const nextHash =
         tab === 'video'
           ? '#video'
+          : tab === 'meta'
+          ? '#meta-ai'
           : tab === 'scanner'
           ? '#synthid'
           : tab === 'brush'
@@ -91,6 +95,8 @@ export function App() {
   const themeClass =
     activeTab === 'video'
       ? 'theme-video'
+      : activeTab === 'meta'
+      ? 'theme-meta'
       : activeTab === 'scanner'
       ? 'theme-omni'
       : activeTab === 'brush'
@@ -141,6 +147,8 @@ export function App() {
         )}
 
         {activeTab === 'video' && <VideoStudio onNotify={notify} />}
+
+        {activeTab === 'meta' && <MetaAIStudio onNotify={notify} />}
 
         {activeTab === 'scanner' && (
           <MetadataScannerStudio

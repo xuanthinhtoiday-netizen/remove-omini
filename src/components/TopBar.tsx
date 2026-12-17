@@ -1,7 +1,15 @@
-import { Film, Image as ImageIcon, Paintbrush, Radar, Upload, Wand2 } from 'lucide-react';
+import {
+  Film,
+  Image as ImageIcon,
+  Infinity as InfinityIcon,
+  Paintbrush,
+  Radar,
+  Upload,
+  Wand2,
+} from 'lucide-react';
 import React from 'react';
 
-export type AppTab = 'image' | 'video' | 'scanner' | 'brush' | 'enhance';
+export type AppTab = 'image' | 'video' | 'meta' | 'scanner' | 'brush' | 'enhance';
 
 interface TopBarProps {
   activeTab: AppTab;
@@ -26,6 +34,11 @@ export const TopBar: React.FC<TopBarProps> = ({
       id: 'video',
       label: 'Xóa Logo Video',
       icon: <Film size={15} />,
+    },
+    {
+      id: 'meta',
+      label: 'Xóa Logo Meta AI',
+      icon: <InfinityIcon size={15} />,
     },
     {
       id: 'scanner',

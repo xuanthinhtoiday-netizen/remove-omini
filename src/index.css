@@ -67,6 +67,14 @@
   --accent-soft: rgba(6, 182, 212, 0.15);
 }
 
+.theme-meta {
+  --accent-1: #0081fb;
+  --accent-2: #00c6ff;
+  --accent-3: #a033ff;
+  --accent-glow: rgba(0, 129, 251, 0.44);
+  --accent-soft: rgba(0, 129, 251, 0.16);
+}
+
 * {
   box-sizing: border-box;
   margin: 0;
@@ -1850,4 +1858,78 @@ input[type='range'].studio-slider::-webkit-slider-thumb:hover {
   border-color: transparent;
   color: #ffffff;
   box-shadow: 0 4px 14px var(--accent-glow);
+}
+
+/* Meta AI Batch Thumbnail Strip */
+.meta-thumb-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  overflow-x: auto;
+  border-top: 1px solid var(--border-subtle);
+  background: rgba(7, 9, 15, 0.92);
+}
+
+.meta-thumb-card {
+  position: relative;
+  width: 72px;
+  height: 54px;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 2px solid transparent;
+  cursor: pointer;
+  flex-shrink: 0;
+  background: #05070d;
+  transition: all 0.16s ease;
+}
+
+.meta-thumb-card:hover {
+  border-color: rgba(255, 255, 255, 0.35);
+}
+
+.meta-thumb-card.active {
+  border-color: var(--accent-2);
+  box-shadow: 0 0 14px var(--accent-glow);
+}
+
+.meta-thumb-card img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.meta-thumb-badge {
+  position: absolute;
+  bottom: 3px;
+  left: 3px;
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 5px;
+  background: rgba(0, 0, 0, 0.72);
+  color: #e2e8f0;
+}
+
+.meta-thumb-remove {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 16px;
+  height: 16px;
+  border: none;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.85);
+  color: #f8fafc;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+
+.meta-thumb-card:hover .meta-thumb-remove {
+  opacity: 1;
 }

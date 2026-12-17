@@ -29,6 +29,7 @@ import {
   type EnhanceSettings,
 } from './enhanceEngine';
 import { inpaintMaskRegion, rasterizeBrushMask } from './inpaintEngine';
+import { clampRoi, type MetaAiSettings } from './metaAiRemover';
 import { loadReferenceMasks } from './referenceMasks';
 import type { BrushStroke } from '../types';
 
@@ -838,6 +839,211 @@ export async function exportEnhancedVideoMp4(
     originalUrl,
     width: outW,
     height: outH,
+    ext: 'mp4',
+    mime: 'video/mp4',
+    hasAudio,
+    frameCount,
+  };
+}
+
+/**
+ * High-speed local WebCodecs + MediaBunny MP4 Meta AI watermark remover.
+ * Applies a locked corner mask (smart stroke mask or full rounded box) via ROI-only
+ * inpainting to every frame while preserving 100% original audio track.
+ */
+export async function exportMetaAiCleanedVideoMp4(
+  file: File,
+  settings: MetaAiSettings,
+  lockedMask: Uint8Array,
+  onProgress: (pct: number, framesProcessed: number, phase: string) => void,
+  abortSignal?: AbortSignal
+): Promise<VideoExportResult> {
+  if (!isWebCodecsVideoSupported()) {
+    throw new Error(
+      'Trình duyệt của bạn không hỗ trợ WebCodecs VideoEncoder. Vui lòng dùng Chrome hoặc Edge trên máy tính.'
+    );
+  }
+
+  if (typeof canEncodeVideo === 'function' && !(await canEncodeVideo('avc'))) {
+    throw new Error(
+      'Trình duyệt không hỗ trợ mã hóa H.264/AVC cục bộ. Hãy thử Chrome hoặc Edge desktop.'
+    );
+  }
+
+  const originalUrl = URL.createObjectURL(file);
+  const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
+
+  const videoTrack = await input.getPrimaryVideoTrack();
+  if (!videoTrack) {
+    input.dispose?.();
+    URL.revokeObjectURL(originalUrl);
+    throw new Error('Không tìm thấy luồng video hợp lệ trong file.');
+  }
+
+  const width = videoTrack.displayWidth ?? videoTrack.codedWidth;
+  const height = videoTrack.displayHeight ?? videoTrack.codedHeight;
+  const duration = await input.computeDuration().catch(() => 0);
+
+  const roi = clampRoi(settings.roi, width, height);
+  const pad = settings.textureRefine ? 18 : 8;
+  const wx0 = Math.max(0, roi.x - pad);
+  const wy0 = Math.max(0, roi.y - pad);
+  const wx1 = Math.min(width, roi.x + roi.width + pad);
+  const wy1 = Math.min(height, roi.y + roi.height + pad);
+  const ww = Math.max(1, wx1 - wx0);
+  const wh = Math.max(1, wy1 - wy0);
+  const localRoi = {
+    x: roi.x - wx0,
+    y: roi.y - wy0,
+    width: roi.width,
+    height: roi.height,
+  };
+
+  let frameRate = 30;
+  try {
+    const stats = await videoTrack.computePacketStats(120);
+    if (stats?.averagePacketRate) frameRate = Math.round(stats.averagePacketRate);
+  } catch {
+    // Keep 30fps default
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
+
+  const target = new BufferTarget();
+  const output = new Output({ format: new Mp4OutputFormat(), target });
+  const videoSource = new CanvasSource(canvas, {
+    codec: 'avc',
+    bitrate: QUALITY_HIGH,
+    keyFrameInterval: 2,
+    sizeChangeBehavior: 'passThrough',
+  });
+  output.addVideoTrack(videoSource, { frameRate });
+
+  let audioSource: EncodedAudioPacketSource | null = null;
+  let audioTrack: Awaited<ReturnType<typeof input.getPrimaryAudioTrack>> = null;
+  let audioDecoderConfig: AudioDecoderConfig | null = null;
+  let hasAudio = false;
+
+  try {
+    audioTrack = await input.getPrimaryAudioTrack();
+    if (audioTrack) {
+      const audioCodec = await audioTrack.getCodec();
+      audioDecoderConfig = await audioTrack.getDecoderConfig().catch(() => null);
+      if (audioCodec && audioDecoderConfig) {
+        audioSource = new EncodedAudioPacketSource(audioCodec);
+        output.addAudioTrack(audioSource);
+        hasAudio = true;
+      }
+    }
+  } catch {
+    audioSource = null;
+    hasAudio = false;
+  }
+
+  await output.start();
+  onProgress(1, 0, 'Đang giải mã & xóa logo Meta AI từng khung hình (WebCodecs)...');
+
+  const fallbackDur = frameRate > 0 ? 1 / frameRate : 1 / 30;
+  const sink = new VideoSampleSink(videoTrack);
+  let firstTimestamp: number | null = null;
+  let lastTimestamp = -1;
+  let frameCount = 0;
+
+  try {
+    for await (const sample of sink.samples()) {
+      if (abortSignal?.aborted) {
+        sample.close();
+        throw new Error('Đã hủy xuất video.');
+      }
+
+      if (firstTimestamp === null) firstTimestamp = sample.timestamp;
+      let timestamp = sample.timestamp - firstTimestamp;
+      if (!(timestamp >= 0)) timestamp = 0;
+      if (timestamp <= lastTimestamp) timestamp = lastTimestamp + fallbackDur;
+      const dur =
+        Number.isFinite(sample.duration) && sample.duration > 0 ? sample.duration : fallbackDur;
+      lastTimestamp = timestamp;
+
+      sample.draw(ctx, 0, 0, width, height);
+      sample.close();
+
+      const px = ctx.getImageData(wx0, wy0, ww, wh);
+      inpaintMaskRegion(px, localRoi, lockedMask, {
+        textureRefine: settings.textureRefine,
+        featherRadius: settings.featherRadius,
+      });
+      const bmp = await createImageBitmap(px);
+      ctx.drawImage(bmp, wx0, wy0);
+      bmp.close();
+
+      await videoSource.add(timestamp, dur);
+      frameCount++;
+
+      if (duration > 0) {
+        const pct = Math.min(96, Math.round((timestamp / duration) * 96));
+        onProgress(pct, frameCount, 'Đang xóa logo Meta AI & mã hóa H.264 MP4...');
+      }
+    }
+  } catch (err) {
+    videoSource.close();
+    audioSource?.close();
+    input.dispose?.();
+    URL.revokeObjectURL(originalUrl);
+    throw err;
+  }
+
+  videoSource.close();
+
+  if (audioSource && audioTrack) {
+    onProgress(97, frameCount, 'Đang ghép giữ nguyên âm thanh gốc...');
+    try {
+      const offset = firstTimestamp ?? 0;
+      const aSink = new EncodedPacketSink(audioTrack);
+      let isFirstAudio = true;
+      let lastAudioTs = -1;
+      for await (const packet of aSink.packets()) {
+        let newTs = packet.timestamp - offset;
+        if (newTs < 0) continue;
+        if (newTs <= lastAudioTs) newTs = lastAudioTs + 1e-6;
+        lastAudioTs = newTs;
+        let outPacket = packet;
+        if (newTs !== packet.timestamp && typeof packet.clone === 'function') {
+          outPacket = packet.clone({ timestamp: newTs });
+        }
+        await audioSource.add(
+          outPacket,
+          isFirstAudio && audioDecoderConfig ? { decoderConfig: audioDecoderConfig } : undefined
+        );
+        isFirstAudio = false;
+      }
+    } catch (e) {
+      console.warn('Audio passthrough skipped:', e);
+    } finally {
+      audioSource.close();
+    }
+  }
+
+  onProgress(99, frameCount, 'Đang đóng gói file MP4...');
+  await output.finalize();
+  input.dispose?.();
+
+  if (!target.buffer) {
+    URL.revokeObjectURL(originalUrl);
+    throw new Error('Không tạo được dữ liệu video đầu ra.');
+  }
+
+  const blob = new Blob([target.buffer], { type: 'video/mp4' });
+  onProgress(100, frameCount, 'Hoàn tất!');
+
+  return {
+    blob,
+    url: URL.createObjectURL(blob),
+    originalUrl,
+    width,
+    height,
     ext: 'mp4',
     mime: 'video/mp4',
     hasAudio,
