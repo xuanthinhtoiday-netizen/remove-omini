@@ -29,7 +29,15 @@ import {
   type EnhanceSettings,
 } from './enhanceEngine';
 import { inpaintMaskRegion, rasterizeBrushMask } from './inpaintEngine';
-import { clampRoi, type MetaAiSettings } from './metaAiRemover';
+import {
+  META_AI_VIDEO_SLOTS,
+  buildMetaAiMask,
+  clampRoi,
+  getMetaAiPresetRoi,
+  scoreMetaAiSlot,
+  type MetaAiPresetKey,
+  type MetaAiSettings,
+} from './metaAiRemover';
 import { loadReferenceMasks } from './referenceMasks';
 import type { BrushStroke } from '../types';
 
@@ -848,13 +856,14 @@ export async function exportEnhancedVideoMp4(
 
 /**
  * High-speed local WebCodecs + MediaBunny MP4 Meta AI watermark remover.
- * Applies a locked corner mask (smart stroke mask or full rounded box) via ROI-only
- * inpainting to every frame while preserving 100% original audio track.
+ * Supports per-frame automatic tracking of jumping Meta AI video watermarks
+ * (e.g. Upper-Right 25% <-> Lower-Left 75%) with fade-in/fade-out tail hold
+ * and fresh per-frame adaptive masks so the rotating 8-petal spinner icon is
+ * cleanly erased at every angle, while preserving 100% original audio track.
  */
 export async function exportMetaAiCleanedVideoMp4(
   file: File,
   settings: MetaAiSettings,
-  lockedMask: Uint8Array,
   onProgress: (pct: number, framesProcessed: number, phase: string) => void,
   abortSignal?: AbortSignal
 ): Promise<VideoExportResult> {
@@ -884,21 +893,6 @@ export async function exportMetaAiCleanedVideoMp4(
   const height = videoTrack.displayHeight ?? videoTrack.codedHeight;
   const duration = await input.computeDuration().catch(() => 0);
 
-  const roi = clampRoi(settings.roi, width, height);
-  const pad = settings.textureRefine ? 18 : 8;
-  const wx0 = Math.max(0, roi.x - pad);
-  const wy0 = Math.max(0, roi.y - pad);
-  const wx1 = Math.min(width, roi.x + roi.width + pad);
-  const wy1 = Math.min(height, roi.y + roi.height + pad);
-  const ww = Math.max(1, wx1 - wx0);
-  const wh = Math.max(1, wy1 - wy0);
-  const localRoi = {
-    x: roi.x - wx0,
-    y: roi.y - wy0,
-    width: roi.width,
-    height: roi.height,
-  };
-
   let frameRate = 30;
   try {
     const stats = await videoTrack.computePacketStats(120);
@@ -906,6 +900,75 @@ export async function exportMetaAiCleanedVideoMp4(
   } catch {
     // Keep 30fps default
   }
+
+  const pad = Math.max(settings.textureRefine ? 20 : 12, 14);
+  const tailHoldFrames = Math.max(8, Math.round(frameRate * 0.55));
+
+  interface TrackedSlot {
+    key: MetaAiPresetKey;
+    roi: { x: number; y: number; width: number; height: number };
+    tailFrames: number;
+    locked: boolean;
+  }
+
+  const trackedSlots: TrackedSlot[] = [];
+  if (settings.autoTrack) {
+    const slotKeys = Array.from(
+      new Set<MetaAiPresetKey>([...META_AI_VIDEO_SLOTS, settings.presetKey])
+    );
+    for (const key of slotKeys) {
+      trackedSlots.push({
+        key,
+        roi:
+          key === settings.presetKey
+            ? clampRoi(settings.roi, width, height)
+            : getMetaAiPresetRoi(key, width, height),
+        // Give initial preset & UR-25 a short fade-in head window so frame 0 fade-in is cleanly erased
+        tailFrames: key === settings.presetKey || key === 'ur-25' ? tailHoldFrames : 0,
+        locked: false,
+      });
+    }
+  } else {
+    trackedSlots.push({
+      key: settings.presetKey,
+      roi: clampRoi(settings.roi, width, height),
+      tailFrames: Number.MAX_SAFE_INTEGER,
+      locked: true,
+    });
+  }
+
+  const cleanRoiInPlace = async (
+    ctx: CanvasRenderingContext2D,
+    roi: { x: number; y: number; width: number; height: number }
+  ) => {
+    const r = clampRoi(roi, width, height);
+    const wx0 = Math.max(0, r.x - pad);
+    const wy0 = Math.max(0, r.y - pad);
+    const wx1 = Math.min(width, r.x + r.width + pad);
+    const wy1 = Math.min(height, r.y + r.height + pad);
+    const ww = Math.max(1, wx1 - wx0);
+    const wh = Math.max(1, wy1 - wy0);
+    const localRoi = {
+      x: r.x - wx0,
+      y: r.y - wy0,
+      width: r.width,
+      height: r.height,
+    };
+
+    const px = ctx.getImageData(wx0, wy0, ww, wh);
+    const mask = buildMetaAiMask(px, localRoi, {
+      maskMode: settings.maskMode,
+      sensitivity: settings.sensitivity,
+      dilateRadius: settings.dilateRadius,
+    });
+    inpaintMaskRegion(px, localRoi, mask, {
+      textureRefine: settings.textureRefine,
+      featherRadius: settings.featherRadius,
+    });
+    const bmp = await createImageBitmap(px);
+    ctx.drawImage(bmp, wx0, wy0);
+    bmp.close();
+  };
 
   const canvas = document.createElement('canvas');
   canvas.width = width;
@@ -944,7 +1007,13 @@ export async function exportMetaAiCleanedVideoMp4(
   }
 
   await output.start();
-  onProgress(1, 0, 'Đang giải mã & xóa logo Meta AI từng khung hình (WebCodecs)...');
+  onProgress(
+    1,
+    0,
+    settings.autoTrack
+      ? 'Đang giải mã & tự bám xóa logo Meta AI nhảy vị trí (WebCodecs)...'
+      : 'Đang giải mã & xóa logo Meta AI từng khung hình (WebCodecs)...'
+  );
 
   const fallbackDur = frameRate > 0 ? 1 / frameRate : 1 / 30;
   const sink = new VideoSampleSink(videoTrack);
@@ -970,21 +1039,73 @@ export async function exportMetaAiCleanedVideoMp4(
       sample.draw(ctx, 0, 0, width, height);
       sample.close();
 
-      const px = ctx.getImageData(wx0, wy0, ww, wh);
-      inpaintMaskRegion(px, localRoi, lockedMask, {
-        textureRefine: settings.textureRefine,
-        featherRadius: settings.featherRadius,
-      });
-      const bmp = await createImageBitmap(px);
-      ctx.drawImage(bmp, wx0, wy0);
-      bmp.close();
+      if (settings.autoTrack) {
+        // Re-score candidate slots every frame using fast cropped wordmark NCC
+        let bestSlot: TrackedSlot | null = null;
+        let bestScore = 0;
+        const detectPad = 14;
+
+        for (const slot of trackedSlots) {
+          const sx0 = Math.max(0, slot.roi.x - detectPad);
+          const sy0 = Math.max(0, slot.roi.y - detectPad);
+          const sx1 = Math.min(width, slot.roi.x + slot.roi.width + detectPad);
+          const sy1 = Math.min(height, slot.roi.y + slot.roi.height + detectPad);
+          const sw = Math.max(1, sx1 - sx0);
+          const sh = Math.max(1, sy1 - sy0);
+          const patch = ctx.getImageData(sx0, sy0, sw, sh);
+          const localRoi = {
+            x: slot.roi.x - sx0,
+            y: slot.roi.y - sy0,
+            width: slot.roi.width,
+            height: slot.roi.height,
+          };
+          const { score, bestRoi } = scoreMetaAiSlot(patch, localRoi, slot.locked ? 4 : 8);
+          if (score >= 0.14) {
+            slot.tailFrames = tailHoldFrames;
+            if (!slot.locked && score >= 0.22) {
+              slot.roi = clampRoi(
+                { x: sx0 + bestRoi.x, y: sy0 + bestRoi.y, width: slot.roi.width, height: slot.roi.height },
+                width,
+                height
+              );
+              slot.locked = true;
+            }
+          } else if (slot.tailFrames > 0) {
+            slot.tailFrames--;
+          }
+          if (score > bestScore) {
+            bestScore = score;
+            bestSlot = slot;
+          }
+        }
+
+        // If no slot currently active (e.g. bright background weakened NCC), gently hold best candidate if >= 0.10
+        const anyActive = trackedSlots.some((s) => s.tailFrames > 0);
+        if (!anyActive && bestSlot && bestScore >= 0.1) {
+          bestSlot.tailFrames = 4;
+        }
+
+        for (const slot of trackedSlots) {
+          if (slot.tailFrames > 0) {
+            await cleanRoiInPlace(ctx, slot.roi);
+          }
+        }
+      } else {
+        await cleanRoiInPlace(ctx, trackedSlots[0].roi);
+      }
 
       await videoSource.add(timestamp, dur);
       frameCount++;
 
       if (duration > 0) {
         const pct = Math.min(96, Math.round((timestamp / duration) * 96));
-        onProgress(pct, frameCount, 'Đang xóa logo Meta AI & mã hóa H.264 MP4...');
+        onProgress(
+          pct,
+          frameCount,
+          settings.autoTrack
+            ? 'Đang tự bám & xóa logo Meta AI · mã hóa H.264 MP4...'
+            : 'Đang xóa logo Meta AI & mã hóa H.264 MP4...'
+        );
       }
     }
   } catch (err) {

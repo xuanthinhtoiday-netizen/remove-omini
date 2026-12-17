@@ -28,7 +28,6 @@ import {
 } from '../engine/mediabunnyVideo';
 import {
   META_AI_PRESETS,
-  buildMetaAiMask,
   clampRoi,
   detectMetaAiWatermark,
   getMetaAiPresetRoi,
@@ -149,8 +148,9 @@ function makeDefaultSettings(detection: MetaAiDetection, isVideo: boolean): Meta
   return {
     presetKey: detection.presetKey,
     roi: detection.roi,
-    maskMode: isVideo ? 'full-box' : 'smart-mask',
-    sensitivity: 0.45,
+    maskMode: 'smart-mask',
+    autoTrack: isVideo,
+    sensitivity: 0.52,
     dilateRadius: 2,
     featherRadius: 2,
     textureRefine: !isVideo,
@@ -248,7 +248,7 @@ export const MetaAIStudio: React.FC<MetaAIStudioProps> = ({ onNotify }) => {
           } else {
             const frame = await grabBestVideoPreviewFrame(file);
             const url = URL.createObjectURL(file);
-            const detection = detectMetaAiWatermark(frame.imageData);
+            const detection = detectMetaAiWatermark(frame.imageData, true);
             const initTime =
               frame.timestamp ??
               Math.min(frame.duration * 0.35, Math.max(0, frame.duration - 0.05));
@@ -299,14 +299,8 @@ export const MetaAIStudio: React.FC<MetaAIStudioProps> = ({ onNotify }) => {
       if (cancelled) return;
       const { width, height, imageData, settings } = activeEntry;
       const roi = clampRoi(settings.roi, width, height);
-      const mask = buildMetaAiMask(imageData, roi, {
-        maskMode: settings.maskMode,
-        sensitivity: settings.sensitivity,
-        dilateRadius: settings.dilateRadius,
-      });
-
       const copy = new ImageData(new Uint8ClampedArray(imageData.data), width, height);
-      const { paddedRoi } = removeMetaAiWatermark(copy, { ...settings, roi }, mask);
+      const { paddedRoi, mask } = removeMetaAiWatermark(copy, settings, roi);
 
       const cleanCanvas = document.createElement('canvas');
       cleanCanvas.width = width;
@@ -439,9 +433,22 @@ export const MetaAIStudio: React.FC<MetaAIStudioProps> = ({ onNotify }) => {
           const cx = c.getContext('2d', { willReadFrequently: true })!;
           cx.drawImage(v, 0, 0, entry.width, entry.height);
           const imageData = cx.getImageData(0, 0, entry.width, entry.height);
-          updateEntry(entry.id, (prev) =>
-            prev.kind === 'video' ? { ...prev, imageData, currentTime: clamped } : prev
-          );
+          updateEntry(entry.id, (prev) => {
+            if (prev.kind !== 'video') return prev;
+            if (prev.settings.autoTrack) {
+              const det = detectMetaAiWatermark(imageData, true);
+              if (det.matchFound) {
+                return {
+                  ...prev,
+                  imageData,
+                  currentTime: clamped,
+                  detection: det,
+                  settings: { ...prev.settings, presetKey: det.presetKey, roi: det.roi },
+                };
+              }
+            }
+            return { ...prev, imageData, currentTime: clamped };
+          });
         } catch {
           // ignore
         }
@@ -482,7 +489,7 @@ export const MetaAIStudio: React.FC<MetaAIStudioProps> = ({ onNotify }) => {
 
   const handleAutoDetectAgain = () => {
     if (!activeEntry) return;
-    const det = detectMetaAiWatermark(activeEntry.imageData);
+    const det = detectMetaAiWatermark(activeEntry.imageData, activeEntry.kind === 'video');
     updateEntry(activeEntry.id, (prev) => ({
       ...prev,
       detection: det,
@@ -585,16 +592,9 @@ export const MetaAIStudio: React.FC<MetaAIStudioProps> = ({ onNotify }) => {
 
     try {
       const roi = clampRoi(entry.settings.roi, entry.width, entry.height);
-      const lockedMask = buildMetaAiMask(entry.imageData, roi, {
-        maskMode: entry.settings.maskMode,
-        sensitivity: entry.settings.sensitivity,
-        dilateRadius: entry.settings.dilateRadius,
-      });
-
       const res = await exportMetaAiCleanedVideoMp4(
         entry.file,
         { ...entry.settings, roi },
-        lockedMask,
         (pct, count, phase) => {
           setExportPct(pct);
           setExportFrames(count);
@@ -1049,6 +1049,28 @@ export const MetaAIStudio: React.FC<MetaAIStudioProps> = ({ onNotify }) => {
             <div className="section-label">
               <span>Vị trí Logo Meta AI</span>
             </div>
+            {isVideo && (
+              <div className="toggle-row" style={{ marginBottom: 4 }}>
+                <span style={{ fontSize: 12 }}>
+                  <strong>Tự bám logo nhảy vị trí</strong>
+                  <div style={{ fontSize: 10.5, color: 'var(--text-secondary)', fontWeight: 400 }}>
+                    Bám Trên-Phải 25% ↔ Dưới-Trái 75% mỗi khung hình
+                  </div>
+                </span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={activeEntry.settings.autoTrack}
+                  disabled={isExportingVideo}
+                  className={`switch ${activeEntry.settings.autoTrack ? 'on' : ''}`}
+                  onClick={() =>
+                    updateActiveSettings({ autoTrack: !activeEntry.settings.autoTrack })
+                  }
+                >
+                  <span className="switch-knob" />
+                </button>
+              </div>
+            )}
             <div className="enhance-preset-grid">
               {META_AI_PRESETS.map((p) => (
                 <button
